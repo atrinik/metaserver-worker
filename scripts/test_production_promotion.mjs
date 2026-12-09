@@ -361,9 +361,11 @@ test("workflow has a single manual serialized writer and credentials only in exe
   assert.doesNotMatch(promotion, /contents: write|id-token: write/u);
   // Validation runs the selected release under its own pinned Node, after the
   // controller preflight; the credentialed promotion keeps the controller's Node.
+  // The pinned npm must install into that Node, so its setup precedes npm.
   const selectedNode = validation.indexOf("node-version-file: selected/.nvmrc");
   assert(selectedNode > validation.indexOf("path: selected"));
-  assert(selectedNode < validation.indexOf("npm ci"));
+  assert(selectedNode < validation.indexOf("run: npm install"));
+  assert.match(promotion, /node-version-file: controller\/\.nvmrc/u);
   assert.doesNotMatch(promotion, /selected\/\.nvmrc/u);
 });
 
