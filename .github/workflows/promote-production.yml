@@ -74,6 +74,14 @@ jobs:
           ref: ${{ steps.source.outputs.source_sha }}
           path: selected
           persist-credentials: false
+      # The selected release's checks assert its own pinned Node, so validate it
+      # under that Node; a release cut before a controller Node change stays
+      # promotable. The promote job keeps the controller's Node.
+      - name: Select the selected release's pinned Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: selected/.nvmrc
+          package-manager-cache: false
       - name: Select pinned npm
         run: npm install --global --ignore-scripts npm@11.16.0
       - name: Validate selected source without deployment credentials
