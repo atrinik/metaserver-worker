@@ -33,7 +33,7 @@
     "deploy:development:dry-run": "node scripts/production-delivery.mjs --environment development --dry-run"
   },
   "engines": {
-    "node": "24.18.1",
+    "node": "26.14.0",
     "npm": "11.16.0"
   },
   "packageManager": "npm@11.16.0",

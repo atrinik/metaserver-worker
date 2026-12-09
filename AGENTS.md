@@ -3,7 +3,7 @@
 - This repository owns the Cloudflare Worker bootstrap, QUIC rendezvous
   protocol, admin policy, D1 schema, and Durable Object coordination. Keep game
   server/client implementation in their standalone repositories.
-- Use the `.nvmrc` Node 24.18.1 and `packageManager` npm 11.16.0 pins with the
+- Use the `.nvmrc` Node 26.14.0 and `packageManager` npm 11.16.0 pins with the
   lockfile. Run `npm ci` for a clean dependency tree and `npm run check` before
   submitting.
 - Preserve strict request-size, identity, candidate-address, ticket, certificate-hash,
