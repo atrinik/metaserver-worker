@@ -79,7 +79,7 @@
     }
   ],
   "toolchain": {
-    "node": "24.18.1",
+    "node": "26.15.0",
     "npm": "11.16.0",
     "lockfile": "package-lock.json"
   },

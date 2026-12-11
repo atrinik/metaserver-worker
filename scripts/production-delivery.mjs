@@ -235,8 +235,8 @@ function boundedIntegerVariable(variables, name, minimum, maximum) {
 // The delivery engine trusts every contract field, so pin each reviewed live
 // contract exactly. A contract edit must update its digest in the same change.
 const liveContractDigests = Object.freeze({
-  production: "a41476a5bd0709b7f8ecfc4a14fb9eda2181cace9484f20b1a35ef08c6120df4",
-  development: "af5c5a635a3a3198be00e44cac01365529cb708f6d8d128003f8c6978644ab87",
+  production: "2bde475bd7c290a36759f018814fca60c285427a9aa1800d37b7e237c36b00c8",
+  development: "0ca542da14de5d3604c354fc8aad0676ee29ef6fc858d127a6c59727dc711979",
 });
 
 export async function validateDeliveryContract(contract) {

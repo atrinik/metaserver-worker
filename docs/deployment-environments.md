@@ -243,7 +243,10 @@ provenance must resolve to the exact SHA and successful protected-main source
 validation; a mutable tag, prerelease, missing check or substituted artifact
 fails closed. Both selected source and trusted controller must be ancestors of
 fresh current main, allowing deliberate promotion of an older accepted release.
-The selected-source check job receives no production credentials.
+The selected-source check job receives no production credentials and runs the
+selected release's own checks under that release's `.nvmrc` Node, so a release
+cut before a controller Node change stays promotable; the credentialed promote
+job always runs the controller's Node.
 
 Scope credentials to the production GitHub environment and enforce its
 protected-branch gate. The owner's explicit dispatch of the reviewed exact

@@ -359,6 +359,14 @@ test("workflow has a single manual serialized writer and credentials only in exe
     assert(preflight < job.indexOf("run: npm install"));
   }
   assert.doesNotMatch(promotion, /contents: write|id-token: write/u);
+  // Validation runs the selected release under its own pinned Node, after the
+  // controller preflight; the credentialed promotion keeps the controller's Node.
+  // The pinned npm must install into that Node, so its setup precedes npm.
+  const selectedNode = validation.indexOf("node-version-file: selected/.nvmrc");
+  assert(selectedNode > validation.indexOf("path: selected"));
+  assert(selectedNode < validation.indexOf("run: npm install"));
+  assert.match(promotion, /node-version-file: controller\/\.nvmrc/u);
+  assert.doesNotMatch(promotion, /selected\/\.nvmrc/u);
 });
 
 async function launcherFixture(t) {
@@ -431,12 +439,14 @@ for (const [name, mutate] of [
   assert.deepEqual(records.map(JSON.parse), [{ outcome: "production-promotion-stopped", reason: "pinned-node-launch-failed" }]);
 });
 
+// Each probe below is otherwise valid, so it must fail only for its named defect.
+const pinnedNode = (await readFile(new URL("../.nvmrc", import.meta.url), "utf8")).trim();
 for (const [name, result] of [
   ["wrong version", { status: 0, stdout: "v24.0.0\n", stderr: "" }],
   ["empty version", { status: 0, stdout: "", stderr: "" }],
-  ["extra output", { status: 0, stdout: "v24.18.1\nSECRET", stderr: "" }],
-  ["stderr", { status: 0, stdout: "v24.18.1\n", stderr: "SECRET" }],
-  ["nonzero status", { status: 1, stdout: "v24.18.1\n", stderr: "" }],
+  ["extra output", { status: 0, stdout: `v${pinnedNode}\nSECRET`, stderr: "" }],
+  ["stderr", { status: 0, stdout: `v${pinnedNode}\n`, stderr: "SECRET" }],
+  ["nonzero status", { status: 1, stdout: `v${pinnedNode}\n`, stderr: "" }],
   ["signal", { status: null, signal: "SIGKILL", stdout: "", stderr: "" }],
   ["timeout or oversized output", { error: new Error("SECRET private path"), status: null }],
 ]) test(`launcher rejects probe ${name} without starting the controller`, async (t) => {
