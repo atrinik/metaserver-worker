@@ -124,6 +124,22 @@ const SESSION_COLUMNS = [
   "session_internal_error",
 ] as const;
 
+// D1 columns are prefixed with `session_`, but the `session_expired` outcome
+// is stored in the `session_expired` column (not `session_session_expired`),
+// so the outcome/column pairing must be explicit rather than derived.
+const SESSION_OUTCOME_COLUMNS: Readonly<
+  Record<RendezvousTerminalOutcome, (typeof SESSION_COLUMNS)[number]>
+> = Object.freeze({
+  completed: "session_completed",
+  client_disconnected: "session_client_disconnected",
+  session_expired: "session_expired",
+  protocol_error: "session_protocol_error",
+  server_unavailable: "session_server_unavailable",
+  server_replaced: "session_server_replaced",
+  authorization_failed: "session_authorization_failed",
+  internal_error: "session_internal_error",
+});
+
 const RESET_WINDOW = `(
   excluded.source_timestamp < rendezvous_health_observations.window_started_at OR
   excluded.source_timestamp >=
@@ -499,7 +515,7 @@ async function upsertObservation(
 function sessionColumn(
   outcome: RendezvousTerminalOutcome,
 ): (typeof SESSION_COLUMNS)[number] {
-  return `session_${outcome}` as (typeof SESSION_COLUMNS)[number];
+  return SESSION_OUTCOME_COLUMNS[outcome];
 }
 
 function normalizeStoredRow(
@@ -528,9 +544,12 @@ function normalizeStoredRow(
     return null;
   }
 
-  const sessionEntries = SESSION_COLUMNS.map((column) => [
-    column.slice("session_".length) as RendezvousTerminalOutcome,
-    boundedStoredInteger(row[column], RENDEZVOUS_HEALTH_MAX_COUNTER),
+  const sessionEntries = RENDEZVOUS_TERMINAL_OUTCOMES.map((outcome) => [
+    outcome,
+    boundedStoredInteger(
+      row[sessionColumn(outcome)],
+      RENDEZVOUS_HEALTH_MAX_COUNTER,
+    ),
   ] as const);
   if (sessionEntries.some(([, value]) => value === null)) {
     return null;
