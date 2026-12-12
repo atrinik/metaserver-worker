@@ -14,6 +14,7 @@ import {
   readRendezvousHealthSnapshot,
   RENDEZVOUS_HEALTH_FRESHNESS_SECONDS,
 } from "../src/rendezvous-health";
+import { RENDEZVOUS_TERMINAL_OUTCOMES } from "../src/rendezvous-contract";
 
 const NOW = 1_000;
 const TOKEN = "test-rendezvous-health-export-token";
@@ -96,6 +97,28 @@ describe("rendezvous health aggregate", () => {
     expect(JSON.stringify(snapshot)).not.toMatch(
       /server_id|room|connection|ticket|candidate|credential|source_address|address/i,
     );
+  });
+
+  it("exports every terminal outcome under its contract key", async () => {
+    for (const [offset, outcome] of RENDEZVOUS_TERMINAL_OUTCOMES.entries()) {
+      await recordRendezvousSessionObservation(env.DB, outcome, NOW + offset);
+    }
+
+    const snapshot = await readRendezvousHealthSnapshot(
+      env.DB,
+      NOW + RENDEZVOUS_TERMINAL_OUTCOMES.length,
+    );
+    expect(Object.keys(snapshot.recent_sessions.outcomes).sort()).toEqual(
+      Object.keys(noObservationFixture.recent_sessions.outcomes).sort(),
+    );
+    expect(snapshot.recent_sessions.outcomes).toEqual(
+      Object.fromEntries(RENDEZVOUS_TERMINAL_OUTCOMES.map((outcome) => [outcome, 1])),
+    );
+    expect(snapshot.recent_sessions.total).toBe(RENDEZVOUS_TERMINAL_OUTCOMES.length);
+    const stored = await env.DB.prepare(
+      "SELECT session_expired FROM rendezvous_health_observations",
+    ).first<{ session_expired: number }>();
+    expect(stored?.session_expired).toBe(1);
   });
 
   it("does not treat a route-only canary as authenticated health", async () => {
