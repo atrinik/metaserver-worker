@@ -1802,7 +1802,7 @@ test("bundle digests name modules relative to the selected source root", () => {
   // it is left in place and therefore fails closed as an outside module.
   assert.throws(() => sourceRelativeBundle(
     `// ${relative(dirname(ciConfig), ciRoot)}-previous/src/sibling.ts`, ciConfig, ciRoot),
-  /bundle names a module outside the selected source and controller checkouts/u);
+  /names a path outside the selected source and controller checkouts/u);
   for (const inside of [resolve(localRoot, "c.json"), resolve(localRoot, ".wrangler/deploy/c.json")])
     assert.throws(() => sourceRelativeBundle("// src/index.ts", inside, localRoot),
       /bundle configuration must be outside the selected source and controller checkouts/u);
@@ -1816,6 +1816,19 @@ test("bundle digests name modules relative to the selected source root", () => {
     ciConfig, ciRoot, controllerRoot),
   "// node_modules/unenv/dist/runtime/node/buffer.mjs\n// src/index.ts");
 
+  // The longer prefix is removed first, so a shorter one that also occurs
+  // inside it cannot leave a partial `../` path behind.
+  assert.equal(sourceRelativeBundle(
+    "// ../../a/c/node_modules/unenv/x.mjs\n// ../a/c/src/index.ts",
+    "/tmp/q/c.json", "/tmp/a/c", "/a/c"),
+  "// node_modules/unenv/x.mjs\n// src/index.ts");
+
+  // esbuild escapes or requotes these characters in wrapper keys.
+  for (const unusual of ['/home/ow"ner/src', "/home/ow'ner/src", "/home/ow`ner/src",
+    "/home/ow\\ner/src", "/home/r\u00e9al/src", "/home/tab\tbed/src"])
+    assert.throws(() => sourceRelativeBundle("// src/index.ts", ciConfig, unusual),
+      /bundle paths contain characters esbuild escapes or requotes/u);
+
   // A module name left climbing out of the configuration directory would keep
   // the digest path-dependent, so it fails closed.
   for (const residual of [
@@ -1824,7 +1837,7 @@ test("bundle digests name modules relative to the selected source root", () => {
     '  "../../opt/global-cache/init.js"() {',
   ]) {
     assert.throws(() => sourceRelativeBundle(residual, ciConfig, ciRoot, controllerRoot),
-      /bundle names a module outside the selected source and controller checkouts/u);
+      /names a path outside the selected source and controller checkouts/u);
   }
 });
 
@@ -1835,7 +1848,8 @@ test("protected configurations are never written inside a checkout", async () =>
     contract.protectedInputs.publisherConfigVariable,
     contract.protectedInputs.rendezvousConfigVariable,
   ];
-  const previous = [...variables, "TMPDIR"].map((name) => process.env[name]);
+  const restored = [...variables, "TMPDIR", "ATRINIK_DELIVERY_ENVIRONMENT"];
+  const previous = restored.map((name) => process.env[name]);
   // node_modules is ignored, so this stays out of version control even if a
   // regression wrote into it.
   const insideCheckout = resolve(root, "node_modules/.atrinik-private-directory-test");
@@ -1847,11 +1861,15 @@ test("protected configurations are never written inside a checkout", async () =>
     await assert.rejects(materializeProtectedInputs(contract.protectedInputs),
       /private configuration directory must be outside the checkout/u);
     assert.deepEqual(await readdir(insideCheckout), []);
+    // The dry run's checked-in fixtures are guarded the same way.
+    await assert.rejects(runDelivery({ target: "production", mode: "dry-run" }),
+      /private configuration directory must be outside the checkout/u);
+    assert.deepEqual(await readdir(insideCheckout), []);
     await assert.rejects(assertPrivateDirectory(root),
       /private configuration directory must be outside the checkout/u);
-    await assertPrivateDirectory(tmpdir() === insideCheckout ? "/tmp" : tmpdir());
+    await assertPrivateDirectory(dirname(root));
   } finally {
-    [...variables, "TMPDIR"].forEach((name, index) => {
+    restored.forEach((name, index) => {
       if (previous[index] === undefined) delete process.env[name];
       else process.env[name] = previous[index];
     });
