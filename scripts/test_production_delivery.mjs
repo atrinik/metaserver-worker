@@ -1600,7 +1600,7 @@ test("directory proxy bounds hanging fetch, read, cancellation and disposal", as
 });
 
 
-test("live contracts authorize only automatic DEV and explicit production promotion", async () => {
+test("live contracts authorize only automatic DEV and automatic latest-release production promotion", async () => {
   for (const target of ["production", "development"]) {
     const live = JSON.parse(await readFile(resolve(root, `deployment/workers-builds-${target}.json`), "utf8"));
     await assert.doesNotReject(validateDeliveryContract(live));

@@ -224,7 +224,7 @@ function boundedIntegerVariable(variables, name, minimum, maximum) {
 // The delivery engine trusts every contract field, so pin each reviewed live
 // contract exactly. A contract edit must update its digest in the same change.
 const liveContractDigests = Object.freeze({
-  production: "2bde475bd7c290a36759f018814fca60c285427a9aa1800d37b7e237c36b00c8",
+  production: "7074f5a400ee093859284ea631270eb298d3c4c95e6ac3c703a331b14a36e7ff",
   development: "0ca542da14de5d3604c354fc8aad0676ee29ef6fc858d127a6c59727dc711979",
 });
 
@@ -1861,7 +1861,19 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
         deployableDigest: plan.deploy, configDigest: plan.configDigest,
         migrationDigest: plan.migrationDigest, bundles: plan.bundles };
       console.log(JSON.stringify(result));
-      return result;
+      if (target !== "production") return result;
+      if (configs.some((config) => config.account_id !== process.env.CLOUDFLARE_ACCOUNT_ID))
+        fail("production plan account identity drift");
+      // Read-only live predecessor: version IDs stay private to the caller,
+      // which publishes only their digest. Deployment re-reads and fences it.
+      const predecessorVersions = [];
+      const liveSources = [];
+      for (const [index, worker] of contract.workers.entries()) {
+        const active = await readActive(protectedInputs.configPaths[index]);
+        predecessorVersions.push(active.versionId);
+        liveSources.push(validateReadback(worker, configs[index], active, null, { exact: false })?.source ?? null);
+      }
+      return { ...result, predecessorVersions, liveSources };
     } finally { await rm(protectedInputs.directory, { recursive: true, force: true }); }
   }
 

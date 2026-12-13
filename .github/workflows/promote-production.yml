@@ -1,36 +1,19 @@
 name: Promote production
-run-name: Promote ${{ inputs.tag }} at ${{ inputs.source_sha }}
+run-name: Promote latest release after ${{ github.event.workflow_run.name }} at ${{ github.event.workflow_run.head_sha }}
 
+# Every published stable release promotes itself. Semantic-release publishes
+# with the workflow token, which cannot start a `release` event, so completion
+# of the release and of DEV delivery for a main push starts this run. Each run
+# selects the latest immutable stable release itself; there is no manual input.
 on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Immutable published release tag (vN.N.N)
-        required: true
-        type: string
-      source_sha:
-        description: Exact 40-character commit resolved from that tag
-        required: true
-        type: string
-      artifact_digest:
-        description: Approved production deployable SHA-256
-        required: true
-        type: string
-      configuration_digest:
-        description: Approved materialized production configuration SHA-256
-        required: true
-        type: string
-      migration_digest:
-        description: Approved ordered migration ledger SHA-256
-        required: true
-        type: string
-      expected_predecessor:
-        description: SHA-256 of JSON array of core, publisher, rendezvous version IDs
-        required: true
-        type: string
+  workflow_run:
+    workflows: [Semantic Release, Deploy development]
+    types: [completed]
+    branches: [main]
 
-# One production writer across every tag, operator and queued request. A fresh
-# dispatch is required after cancellation/failure; reruns never receive authority.
+# One production writer. GitHub keeps one pending run and replaces it with a
+# newer one; each run re-selects the latest release, so nothing is lost.
+# Reruns never receive authority.
 concurrency:
   group: metaserver-production-promotion
   cancel-in-progress: false
@@ -40,12 +23,16 @@ permissions:
 
 jobs:
   validate:
-    if: github.repository == 'atrinik/metaserver-worker' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    if: github.repository == 'atrinik/metaserver-worker' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == 'atrinik/metaserver-worker'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
       actions: read
+    outputs:
+      eligible: ${{ steps.source.outputs.eligible }}
+      tag: ${{ steps.source.outputs.tag }}
+      source_sha: ${{ steps.source.outputs.source_sha }}
     steps:
       - name: Check out trusted controller
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,18 +44,13 @@ jobs:
         with:
           node-version-file: controller/.nvmrc
           package-manager-cache: false
-      - name: Authenticate selected release before checkout or execution
+      - name: Select the latest ready release before checkout or execution
         id: source
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          ATRINIK_PROMOTION_TAG: ${{ inputs.tag }}
-          ATRINIK_PROMOTION_SHA: ${{ inputs.source_sha }}
-          ATRINIK_PROMOTION_ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
-          ATRINIK_PROMOTION_CONFIG_DIGEST: ${{ inputs.configuration_digest }}
-          ATRINIK_PROMOTION_MIGRATION_DIGEST: ${{ inputs.migration_digest }}
-          ATRINIK_PROMOTION_PREDECESSOR: ${{ inputs.expected_predecessor }}
         run: node controller/scripts/production-promotion.mjs --validate-source
-      - name: Check out authenticated selected source
+      - name: Check out selected release
+        if: steps.source.outputs.eligible == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.source.outputs.source_sha }}
@@ -78,13 +60,16 @@ jobs:
       # under that Node; a release cut before a controller Node change stays
       # promotable. The promote job keeps the controller's Node.
       - name: Select the selected release's pinned Node
+        if: steps.source.outputs.eligible == 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: selected/.nvmrc
           package-manager-cache: false
       - name: Select pinned npm
+        if: steps.source.outputs.eligible == 'true'
         run: npm install --global --ignore-scripts npm@11.16.0
       - name: Validate selected source without deployment credentials
+        if: steps.source.outputs.eligible == 'true'
         working-directory: selected
         run: |
           npm ci
@@ -93,7 +78,7 @@ jobs:
 
   promote:
     needs: validate
-    if: github.repository == 'atrinik/metaserver-worker' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    if: github.repository == 'atrinik/metaserver-worker' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && needs.validate.outputs.eligible == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: production
@@ -115,12 +100,8 @@ jobs:
         id: source
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          ATRINIK_PROMOTION_TAG: ${{ inputs.tag }}
-          ATRINIK_PROMOTION_SHA: ${{ inputs.source_sha }}
-          ATRINIK_PROMOTION_ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
-          ATRINIK_PROMOTION_CONFIG_DIGEST: ${{ inputs.configuration_digest }}
-          ATRINIK_PROMOTION_MIGRATION_DIGEST: ${{ inputs.migration_digest }}
-          ATRINIK_PROMOTION_PREDECESSOR: ${{ inputs.expected_predecessor }}
+          ATRINIK_PROMOTION_TAG: ${{ needs.validate.outputs.tag }}
+          ATRINIK_PROMOTION_SHA: ${{ needs.validate.outputs.source_sha }}
         run: node controller/scripts/production-promotion.mjs --validate-source
       - name: Check out authenticated selected source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,20 +117,35 @@ jobs:
       - name: Install integrity-pinned selected dependencies
         working-directory: selected
         run: npm ci --ignore-scripts
-      - name: Verify authority and promote the approved cohort
+      # Read-only: computes the deployable, configuration and migration digests
+      # and the live predecessor digest that the promote step must match.
+      - name: Plan promotion from protected inputs and live production
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ATRINIK_DELIVERY_SOURCE_ROOT: ${{ github.workspace }}/selected
+          ATRINIK_PROMOTION_TAG: ${{ steps.source.outputs.tag }}
+          ATRINIK_PROMOTION_SHA: ${{ steps.source.outputs.source_sha }}
+          ATRINIK_DELIVERY_RESOURCE_POLICY: ${{ secrets.ATRINIK_DELIVERY_RESOURCE_POLICY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ATRINIK_PRODUCTION_CORE_CONFIG: ${{ secrets.ATRINIK_PRODUCTION_CORE_CONFIG }}
+          ATRINIK_PRODUCTION_PUBLISHER_CONFIG: ${{ secrets.ATRINIK_PRODUCTION_PUBLISHER_CONFIG }}
+          ATRINIK_PRODUCTION_RENDEZVOUS_CONFIG: ${{ secrets.ATRINIK_PRODUCTION_RENDEZVOUS_CONFIG }}
+        run: node controller/scripts/production-promotion.mjs --plan
+      - name: Verify authority and promote the planned cohort
         uses: ./controller/.github/actions/promote-production
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ATRINIK_DELIVERY_SOURCE_ROOT: ${{ github.workspace }}/selected
-          ATRINIK_PROMOTION_TAG: ${{ inputs.tag }}
-          ATRINIK_PROMOTION_SHA: ${{ inputs.source_sha }}
-          ATRINIK_PROMOTION_ARTIFACT_DIGEST: ${{ inputs.artifact_digest }}
-          ATRINIK_PROMOTION_CONFIG_DIGEST: ${{ inputs.configuration_digest }}
-          ATRINIK_PROMOTION_MIGRATION_DIGEST: ${{ inputs.migration_digest }}
-          ATRINIK_PROMOTION_PREDECESSOR: ${{ inputs.expected_predecessor }}
+          ATRINIK_PROMOTION_TAG: ${{ steps.source.outputs.tag }}
+          ATRINIK_PROMOTION_SHA: ${{ steps.source.outputs.source_sha }}
+          ATRINIK_PROMOTION_ARTIFACT_DIGEST: ${{ steps.plan.outputs.artifact_digest }}
+          ATRINIK_PROMOTION_CONFIG_DIGEST: ${{ steps.plan.outputs.configuration_digest }}
+          ATRINIK_PROMOTION_MIGRATION_DIGEST: ${{ steps.plan.outputs.migration_digest }}
+          ATRINIK_PROMOTION_PREDECESSOR: ${{ steps.plan.outputs.expected_predecessor }}
           ATRINIK_DELIVERY_RESOURCE_POLICY: ${{ secrets.ATRINIK_DELIVERY_RESOURCE_POLICY }}
           ATRINIK_DELIVERY_RESOURCE_READ_TOKEN: ${{ secrets.ATRINIK_DELIVERY_RESOURCE_READ_TOKEN }}
-          ATRINIK_PRODUCTION_RECOVERY_PUBLIC_KEY: ${{ vars.ATRINIK_PRODUCTION_RECOVERY_PUBLIC_KEY }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ATRINIK_PRODUCTION_CORE_CONFIG: ${{ secrets.ATRINIK_PRODUCTION_CORE_CONFIG }}

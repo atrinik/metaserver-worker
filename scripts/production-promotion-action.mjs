@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Atrinik contributors
-// GitHub supplies artifact runtime credentials only to this trusted Node action.
-// The controller subprocess allowlists keep them out of selected source tooling.
+// This trusted Node action launches the controller under the exact pinned Node.
+// The controller subprocess allowlists keep runtime credentials out of selected
+// source tooling.
 import { spawnSync } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat, readFile, realpath } from "node:fs/promises";

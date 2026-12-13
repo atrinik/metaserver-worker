@@ -254,7 +254,7 @@
     "productionWorkersDev": false,
     "productionPreviewUrls": false,
     "migrationPolicy": "exact-ledger-no-automatic-apply",
-    "controlPlanePolicy": "explicit-immutable-tag-promotion",
+    "controlPlanePolicy": "automatic-latest-release-promotion",
     "deploymentOrder": [
       "core",
       "publisher",
@@ -264,7 +264,7 @@
     "initialApiHandoff": "automatic-unannotated-api-managed-source-only",
     "buildSerialization": "github-actions-production-concurrency",
     "noOp": "selected-source-and-matching-bundles-config-migrations",
-    "recovery": "disabled-circuit-fix-forward-and-fresh-tag-promotion"
+    "recovery": "disabled-circuit-fix-forward-and-next-release-promotion"
   },
   "target": "production"
 }
