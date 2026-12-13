@@ -185,8 +185,8 @@ clipped to that deadline, so the worst-case run time is unchanged. Socket
 timeouts apply to each connect and read, not to a whole response. Each retry
 prints one warning naming the request to standard error, which accounts for any
 repeated negative probe when correlating the fixed block cohort with Security
-Events. Any other response, including `4xx`, a header or body mismatch, an
-oversized body, or a TLS verification, DNS or protocol error, fails on its first
+Events. Any other response, including a complete `4xx`, any other header or
+body mismatch, an oversized body, or a TLS verification, DNS or protocol error, fails on its first
 occurrence. With the defaults (10 second timeout, 15 second deadline), one full
 stall leaves about 4.4 seconds for the retry and the remaining positive
 requests: enough at the origin's usual sub-0.3-second latency, but a second

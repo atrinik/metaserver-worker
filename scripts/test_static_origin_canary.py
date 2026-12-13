@@ -522,6 +522,42 @@ class StaticOriginCanaryTests(unittest.TestCase):
             harness.verify()
         self.assertTrue(all(response.closed for response in harness.opener.responses))
 
+    def test_only_a_body_cut_short_of_one_exact_length_is_truncated(self) -> None:
+        def headers(**values: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+            return {name.replace("_", "-"): value for name, value in values.items()}
+
+        short = b"x" * 10
+        for name, method, status, response_headers, body, maximum, expected in (
+            ("short GET", "GET", 200, headers(content_length=("100",)), short, 4096, 100),
+            ("short error body", "GET", 404, headers(content_length=("100",)), short, 4096, 100),
+            ("short POST denial", "POST", 403, headers(content_length=("100",)), short, 4096, 100),
+            ("declared exactly the bound", "GET", 200, headers(content_length=("100",)), short, 100, 100),
+            ("complete body", "GET", 200, headers(content_length=("10",)), short, 4096, None),
+            ("empty declared body", "GET", 200, headers(content_length=("0",)), b"", 4096, None),
+            ("HEAD", "HEAD", 200, headers(content_length=("100",)), b"", 4096, None),
+            ("HEAD denial", "HEAD", 404, headers(content_length=("100",)), b"", 4096, None),
+            ("informational", "GET", 103, headers(content_length=("100",)), b"", 4096, None),
+            ("no content", "GET", 204, headers(content_length=("100",)), b"", 4096, None),
+            ("not modified", "GET", 304, headers(content_length=("100",)), b"", 4096, None),
+            (
+                "chunked with length",
+                "GET", 200,
+                headers(content_length=("100",), transfer_encoding=("chunked",)),
+                short, 4096, None,
+            ),
+            ("duplicate length", "GET", 200, headers(content_length=("100", "100")), short, 4096, None),
+            ("signed length", "GET", 200, headers(content_length=("+100",)), short, 4096, None),
+            ("padded length", "GET", 200, headers(content_length=("100 ",)), short, 4096, None),
+            ("non-ASCII digits", "GET", 200, headers(content_length=("\u0661\u0660\u0660",)), short, 4096, None),
+            ("declared above the bound", "GET", 200, headers(content_length=("101",)), short, 100, None),
+            ("no length", "GET", 200, {}, short, 4096, None),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    canary.truncated_length(method, status, response_headers, body, maximum),
+                    expected,
+                )
+
     def test_contract_and_permanent_transport_failures_are_not_retried(self) -> None:
         for name, failure, message in (
             ("not found", ("status", 404), r"GET /index.html returned 404"),

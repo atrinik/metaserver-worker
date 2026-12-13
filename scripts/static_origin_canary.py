@@ -268,6 +268,7 @@ def truncated_length(
     declared = headers.get("content-length", ())
     if (
         method == "HEAD"
+        or 100 <= status < 200
         or status in (204, 304)
         or headers.get("transfer-encoding")
         or len(declared) != 1
