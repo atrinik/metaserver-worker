@@ -65,8 +65,12 @@
   the approval. A plan step computes the artifact, configuration and migration
   digests and the live predecessor digest from protected inputs and Cloudflare,
   refuses a live source that is not an ancestor, and the promote step must
-  match exactly those values. Keep fixed production concurrency, first-attempt
-  one-hour runs, the latest-release check at every fence, and reject reruns.
+  match exactly those values. Digests must not depend on the checkout path:
+  plan from the selected root's real path, make esbuild module paths relative
+  to the selected or controller root, fail closed on any other module path,
+  and keep protected configurations outside both checkouts. Keep fixed
+  production concurrency, first-attempt one-hour runs, the latest-release
+  check at every fence, and reject reruns.
   Both environment dry runs must retain zero remote mutation paths.
   The selected Git tree must contain the supported canonical
   `deployment/directory-reconciliation-interface.json` regular blob before any
