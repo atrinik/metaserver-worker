@@ -156,9 +156,10 @@ provider messages or credentials are emitted. Source names are disclosure
 labels, not authority to replace the private policy with source configuration.
 Total output is bounded to 64 KiB; malformed projections or collections over
 4096 entries fail closed. A read or projection failure stops further cohorts.
-The diagnostic still reports non-target plaintext differences for information,
-but the resource fence compares general plaintext for no cohort; origins stay
-pinned. Target plaintext is not compared by this diagnostic. A matched result proves only that resource comparison at
+The diagnostic still reports PROD (non-target) plaintext differences for
+information, but the resource fence compares general plaintext for no cohort,
+so such a mismatch neither blocks delivery nor needs a policy refresh. Origins
+stay pinned. Target plaintext is not compared by this diagnostic. A matched result proves only that resource comparison at
 the time of this run, not deployment readiness, migration state or secret-value
 uniqueness. A mismatch authorizes no automatic repair or policy update.
 

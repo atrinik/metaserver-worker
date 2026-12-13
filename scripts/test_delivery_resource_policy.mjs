@@ -199,14 +199,17 @@ for (const target of ["development", "production"]) {
     if (change === "rename") bindings[index] = { ...bindings[index], name: "PUBLISH_HOURLY_ENABLED" };
     await assertResourcePolicyLive(policy, { target, accountId, readWorker: async (_account, name) => observed.get(name) });
   });
-  test(`${target} still pins non-target origins, secrets and resources`, async () => {
-    for (const change of [
-      (bindings) => { bindings.find(b => b.name === "CLASSIC_DIRECTORY_PUBLIC_ORIGIN").text = "https://drift.invalid"; },
-      (bindings) => { bindings.push({ type: "secret_text", name: "NEW_SECRET" }); },
-      (bindings) => { bindings.find(b => b.type === "d1").id = "other-database"; },
+  test(`${target} still pins non-target origins, services, secrets and resources`, async () => {
+    for (const [index, change] of [
+      [0, (bindings) => { bindings.find(b => b.name === "CLASSIC_DIRECTORY_PUBLIC_ORIGIN").text = "https://drift.invalid"; }],
+      [0, (bindings) => { bindings.splice(bindings.findIndex(b => b.name === "CLASSIC_DIRECTORY_PUBLIC_ORIGIN"), 1); }],
+      [1, (bindings) => { bindings.push({ type: "plain_text", name: "CLASSIC_DIRECTORY_PUBLIC_ORIGIN", text: "https://classic.production.invalid" }); }],
+      [1, (bindings) => { bindings.find(b => b.type === "service").entrypoint = "RendezvousCoordinator"; }],
+      [0, (bindings) => { bindings.push({ type: "secret_text", name: "NEW_SECRET" }); }],
+      [0, (bindings) => { bindings.find(b => b.type === "d1").id = "other-database"; }],
     ]) {
       const { policy, observed } = fixture();
-      change(observed.get(policy.cohorts.find(c => c.environment !== target).workers[0].name).settings.bindings);
+      change(observed.get(policy.cohorts.find(c => c.environment !== target).workers[index].name).settings.bindings);
       await assert.rejects(assertResourcePolicyLive(policy, { target, accountId,
         readWorker: async (_account, name) => observed.get(name) }), /provider.*drift/);
     }
