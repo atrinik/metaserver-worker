@@ -176,6 +176,16 @@ allowlist above; never add a staging prefix to the production hostname rule. The
 credential input;
 resource creation, ruleset changes, and teardown remain separately authorized.
 
+Each verifier request that times out, is reset, loses its chunked body or
+receives an edge `5xx` is attempted at most three times, after 0.5 and 1 second
+backoffs. A retry starts only while it fits before the `--convergence-seconds`
+deadline, and its socket timeout is clipped to that deadline, so retries never
+lengthen the run. Each retry prints one warning to standard error. Any other
+response, including `4xx`, a header or body mismatch, an oversized body, or a
+TLS, DNS or protocol error, fails on its first occurrence. After a production
+promotion, a failed canary still leaves the core circuits disabled; the retry
+only keeps one dropped request from failing the canary.
+
 ## Retired-target gate
 
 Remove the old `meta.atrinik.org` dynamic allowlist and its rate-limiting rule.

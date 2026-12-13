@@ -1,11 +1,16 @@
 import contextlib
+import email.message
 import hashlib
+import http.client
 import io
 import json
 import re
+import socket
+import ssl
 import unittest
+import urllib.error
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from email.utils import formatdate
 from pathlib import Path
 from unittest import mock
@@ -147,7 +152,328 @@ class FakeOrigin:
         return canary.HttpResponse(200, response_headers, body)
 
 
+class FakeTransportResponse:
+    """One urllib response body served from a fake origin response."""
+
+    def __init__(
+        self,
+        response: canary.HttpResponse,
+        read_failure: BaseException | None = None,
+    ) -> None:
+        self.status = response.status
+        self.headers = email.message.Message()
+        for name, values in response.headers.items():
+            for value in values:
+                self.headers[name] = value
+        self.body = io.BytesIO(response.body)
+        self.read_failure = read_failure
+        self.closed = False
+
+    def read(self, size: int) -> bytes:
+        if self.read_failure is not None:
+            raise self.read_failure
+        return self.body.read(size)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+# A failure injected by FakeOpener: raised by open(), raised by read(), or a
+# replacement status served instead of the origin's response.
+Failure = tuple[str, object]
+
+
+class FakeOpener:
+    """Serve a FakeOrigin through the urllib opener interface.
+
+    ``failures`` chooses an injected failure for each (method, path, attempt).
+    A simulated timeout advances the clock by the whole socket timeout, as a
+    real stalled read would; every other exchange costs ``latency``.
+    """
+
+    def __init__(
+        self,
+        origin: FakeOrigin,
+        clock: Clock,
+        failures: Callable[[str, str, int], Failure | None],
+        latency: float = 0.05,
+    ) -> None:
+        self.origin = origin
+        self.clock = clock
+        self.failures = failures
+        self.latency = latency
+        self.attempts: dict[tuple[str, str], int] = {}
+        self.timeouts: list[tuple[str, str, float]] = []
+        self.responses: list[FakeTransportResponse] = []
+
+    def open(self, request, timeout: float):  # noqa: ANN001
+        method = request.get_method()
+        url = request.full_url
+        path = urllib.parse.urlsplit(url).path
+        key = (method, url)
+        self.attempts[key] = self.attempts.get(key, 0) + 1
+        self.timeouts.append((method, url, timeout))
+        failure = self.failures(method, path, self.attempts[key])
+        if failure is not None and failure[0] == "open":
+            error = failure[1]
+            assert isinstance(error, BaseException)
+            if isinstance(error, TimeoutError) or (
+                isinstance(error, urllib.error.URLError)
+                and isinstance(error.reason, TimeoutError)
+            ):
+                self.clock.value += timeout
+            else:
+                self.clock.value += self.latency
+            raise error
+        self.clock.value += self.latency
+        headers = {name.title(): value for name, value in request.header_items()}
+        upstream = self.origin(method, url, headers, 1 << 30)
+        if failure is not None and failure[0] == "status":
+            status = failure[1]
+            assert isinstance(status, int)
+            upstream = canary.HttpResponse(status, {}, b"edge error")
+        read_failure = None
+        if failure is not None and failure[0] == "read":
+            read_failure = failure[1]
+            assert isinstance(read_failure, BaseException)
+            if isinstance(read_failure, TimeoutError):
+                self.clock.value += timeout
+        response = FakeTransportResponse(upstream, read_failure)
+        self.responses.append(response)
+        if upstream.status >= 400:
+            raise urllib.error.HTTPError(
+                url, upstream.status, "error", response.headers, response
+            )
+        return response
+
+
+class TransportHarness:
+    """Run the canary over network_fetch with a FakeOpener and fake clock."""
+
+    def __init__(
+        self,
+        failures: Callable[[str, str, int], Failure | None],
+        timeout: float = 10.0,
+        convergence_seconds: int = 15,
+        origin: FakeOrigin | None = None,
+    ) -> None:
+        self.clock = Clock()
+        self.origin = origin or FakeOrigin("game-v2")
+        self.opener = FakeOpener(self.origin, self.clock, failures)
+        self.stderr = io.StringIO()
+        self.convergence_seconds = convergence_seconds
+        self.deadline = self.clock.now() + convergence_seconds
+        with mock.patch.object(
+            canary.urllib.request, "build_opener", return_value=self.opener
+        ):
+            self.fetch = canary.network_fetch(
+                timeout,
+                deadline=self.deadline,
+                now=self.clock.now,
+                sleep=self.clock.sleep,
+            )
+
+    def attempts(self, method: str, path: str) -> int:
+        return self.opener.attempts.get(
+            (method, "https://canary.example.org" + path), 0
+        )
+
+    def socket_timeouts(self, method: str, path: str) -> list[float]:
+        url = "https://canary.example.org" + path
+        return [
+            timeout
+            for observed_method, observed_url, timeout in self.opener.timeouts
+            if (observed_method, observed_url) == (method, url)
+        ]
+
+    def request(self, method: str, path: str, maximum_bytes: int):  # noqa: ANN201
+        with contextlib.redirect_stderr(self.stderr):
+            return self.fetch(
+                method, "https://canary.example.org" + path, {}, maximum_bytes
+            )
+
+    def verify(self) -> canary.CanaryResult:
+        with contextlib.redirect_stderr(self.stderr):
+            return canary.verify_static_origin(
+                "https://canary.example.org",
+                "canary.example.org",
+                self.origin.profile,
+                self.fetch,
+                now=self.clock.now,
+                sleep=self.clock.sleep,
+                convergence_seconds=self.convergence_seconds,
+            )
+
+
+def no_failure(method: str, path: str, attempt: int) -> Failure | None:
+    return None
+
+
 class StaticOriginCanaryTests(unittest.TestCase):
+    def test_one_transient_transport_failure_is_retried(self) -> None:
+        # The 2026-11-18 promotion failed on exactly this: one read of the
+        # first public artifact timed out once, and the origin then answered.
+        for name, failure in (
+            ("header read timeout", ("open", TimeoutError("The read operation timed out"))),
+            ("connect timeout", ("open", urllib.error.URLError(TimeoutError("timed out")))),
+            ("connection reset", ("open", ConnectionResetError(104, "reset by peer"))),
+            ("remote disconnect", ("open", http.client.RemoteDisconnected("closed"))),
+            ("body read timeout", ("read", TimeoutError("The read operation timed out"))),
+            ("truncated chunk", ("read", http.client.IncompleteRead(b"partial"))),
+            ("edge 503", ("status", 503)),
+            ("edge 522", ("status", 522)),
+        ):
+            with self.subTest(name=name):
+                def once(method, path, attempt, failure=failure):  # noqa: ANN001
+                    if (method, path, attempt) == ("GET", "/index.html", 1):
+                        return failure
+                    return None
+
+                harness = TransportHarness(once)
+                result = harness.verify()
+                self.assertEqual(result.generation, 42)
+                self.assertEqual(result.attempts, 1)
+                # Failed GET, its retry, then the conditional GET.
+                self.assertEqual(harness.attempts("GET", "/index.html"), 3)
+                first, retry, _ = harness.socket_timeouts("GET", "/index.html")
+                self.assertEqual(first, 10.0)
+                self.assertLessEqual(retry, harness.deadline - NOW)
+                self.assertLess(harness.clock.value, harness.deadline)
+                warning = harness.stderr.getvalue()
+                self.assertIn(
+                    "GET https://canary.example.org/index.html attempt 1 of 3: ",
+                    warning,
+                )
+                # Only the failure class is named, never its free-form text.
+                self.assertNotIn("timed out", warning)
+                self.assertNotIn("reset by peer", warning)
+                self.assertTrue(all(
+                    response.closed for response in harness.opener.responses
+                ))
+
+    def test_negative_probe_transport_failure_is_retried(self) -> None:
+        def reset_post(method, path, attempt):  # noqa: ANN001
+            if (method, path, attempt) == ("POST", "/index.json", 1):
+                return ("open", ConnectionResetError(104, "reset by peer"))
+            return None
+
+        harness = TransportHarness(reset_post)
+        self.assertEqual(harness.verify().generation, 42)
+        self.assertEqual(harness.attempts("POST", "/index.json"), 2)
+
+    def test_persistent_timeouts_fail_closed_within_the_deadline(self) -> None:
+        for path in ("/index.html", "/index.json"):
+            with self.subTest(path=path):
+                def always(method, request_path, attempt, path=path):  # noqa: ANN001
+                    if (method, request_path) == ("GET", path):
+                        return ("open", TimeoutError("The read operation timed out"))
+                    return None
+
+                harness = TransportHarness(always)
+                with self.assertRaisesRegex(
+                    canary.CanaryError,
+                    rf"GET https://canary.example.org{path} failed after "
+                    r"2 attempt\(s\): The read operation timed out",
+                ):
+                    harness.verify()
+                # The stalled first attempt costs the whole 10 s timeout; the
+                # retry's socket timeout is clipped to the 15 s deadline.
+                self.assertLessEqual(harness.clock.value, harness.deadline + 1e-6)
+                first, retry = harness.socket_timeouts("GET", path)
+                self.assertEqual(first, 10.0)
+                self.assertGreaterEqual(retry, canary.MINIMUM_RETRY_TIMEOUT)
+                self.assertLess(retry, 10.0)
+
+    def test_short_timeouts_use_every_bounded_attempt(self) -> None:
+        def always(method, path, attempt):  # noqa: ANN001
+            if (method, path) == ("GET", "/index.xml"):
+                return ("open", TimeoutError("timed out"))
+            return None
+
+        harness = TransportHarness(always, timeout=1)
+        with self.assertRaisesRegex(
+            canary.CanaryError, r"index.xml failed after 3 attempt\(s\)"
+        ):
+            harness.verify()
+        self.assertEqual(
+            harness.attempts("GET", "/index.xml"), canary.TRANSPORT_ATTEMPTS
+        )
+        self.assertEqual(harness.stderr.getvalue().count("retrying"), 2)
+
+    def test_persistent_edge_error_reaches_the_status_validator(self) -> None:
+        def always(method, path, attempt):  # noqa: ANN001
+            if (method, path) == ("GET", "/index.json"):
+                return ("status", 503)
+            return None
+
+        harness = TransportHarness(always)
+        with self.assertRaisesRegex(
+            canary.CanaryError, r"GET /index.json returned 503, expected 200"
+        ):
+            harness.verify()
+        self.assertEqual(
+            harness.attempts("GET", "/index.json"), canary.TRANSPORT_ATTEMPTS
+        )
+
+    def test_no_retry_starts_without_time_before_the_deadline(self) -> None:
+        harness = TransportHarness(
+            lambda method, path, attempt: ("open", TimeoutError("timed out")),
+            convergence_seconds=1,
+        )
+        with self.assertRaisesRegex(
+            canary.CanaryError, r"failed after 1 attempt\(s\): timed out"
+        ):
+            harness.request("GET", "/", canary.MAX_ERROR_BYTES)
+        self.assertEqual(harness.attempts("GET", "/"), 1)
+        self.assertEqual(harness.stderr.getvalue(), "")
+
+    def test_contract_and_permanent_transport_failures_are_not_retried(self) -> None:
+        for name, failure, message in (
+            ("not found", ("status", 404), r"GET /index.html returned 404"),
+            ("unauthorized", ("status", 401), r"GET /index.html returned 401"),
+            (
+                "certificate",
+                ("open", urllib.error.URLError(ssl.SSLCertVerificationError("bad"))),
+                r"GET https://canary.example.org/index.html failed: ",
+            ),
+            (
+                "dns",
+                ("open", urllib.error.URLError(socket.gaierror(-2, "Name not known"))),
+                r"GET https://canary.example.org/index.html failed: ",
+            ),
+            (
+                "protocol",
+                ("open", http.client.BadStatusLine("garbage")),
+                r"GET https://canary.example.org/index.html failed: ",
+            ),
+        ):
+            with self.subTest(name=name):
+                def first(method, path, attempt, failure=failure):  # noqa: ANN001
+                    if (method, path) == ("GET", "/index.html"):
+                        return failure
+                    return None
+
+                harness = TransportHarness(first)
+                with self.assertRaisesRegex(canary.CanaryError, message):
+                    harness.verify()
+                self.assertEqual(harness.attempts("GET", "/index.html"), 1)
+                self.assertEqual(harness.stderr.getvalue(), "")
+
+    def test_content_mismatch_is_not_retried(self) -> None:
+        origin = FakeOrigin("game-v2")
+        origin.header_overrides[("/index.json", "Content-Type")] = "text/plain"
+        harness = TransportHarness(no_failure, origin=origin)
+        with self.assertRaisesRegex(canary.CanaryError, "invalid Content-Type"):
+            harness.verify()
+        self.assertEqual(harness.attempts("GET", "/index.json"), 1)
+
+    def test_oversized_body_is_not_retried(self) -> None:
+        harness = TransportHarness(no_failure)
+        with self.assertRaisesRegex(canary.CanaryError, "exceeded 8 bytes"):
+            harness.request("GET", "/index.json", 8)
+        self.assertEqual(harness.attempts("GET", "/index.json"), 1)
+        self.assertTrue(harness.opener.responses[0].closed)
+
     def verify(self, profile: str, fake: FakeOrigin | None = None, **kwargs):
         origin = fake or FakeOrigin(profile)
         clock = kwargs.pop("clock", Clock())
@@ -713,7 +1039,9 @@ class StaticOriginCanaryTests(unittest.TestCase):
     def test_cli_emits_bounded_machine_readable_summary(self) -> None:
         fake = FakeOrigin("game-v2")
         stdout = io.StringIO()
-        with mock.patch.object(canary, "network_fetch", return_value=fake):
+        with mock.patch.object(
+            canary, "network_fetch", return_value=fake
+        ) as network_fetch:
             with mock.patch.object(canary.time, "time", return_value=NOW):
                 with contextlib.redirect_stdout(stdout):
                     result = canary.main([
@@ -722,6 +1050,8 @@ class StaticOriginCanaryTests(unittest.TestCase):
                         "--json",
                     ])
         self.assertEqual(result, 0)
+        # Transport retries share the default 15 s convergence deadline.
+        network_fetch.assert_called_once_with(10.0, deadline=NOW + 15)
         payload = json.loads(stdout.getvalue())
         self.assertEqual(payload["profile"], "game-v2")
         self.assertEqual(payload["generation"], "42")
