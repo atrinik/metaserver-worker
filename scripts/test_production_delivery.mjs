@@ -18,6 +18,7 @@ import {
   deliveryFailureRecord,
   currentDeliveryFailureRecord,
   publicDeliveryWorkers,
+  readLivePredecessor,
   retainPrivateDeliveryEvidence,
   verifyPredecessorHandoff,
   describeSubprocessFailure,
@@ -2017,4 +2018,27 @@ process.exit(spawnSync("/usr/bin/git", ["-C", ${JSON.stringify(directory)}, ...p
       env: { PATH: bin }, encoding: "utf8", timeout: 10_000 });
     assert.equal(result.status, 0, result.stderr);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("plan predecessor capture returns private versions and annotated or null live sources", async () => {
+  const configs = productionConfigs();
+  const sourceSha = "a".repeat(40);
+  const message = role => `atrinik-delivery-v1 source=${sourceSha} deploy=${"b".repeat(64)} migration=${"c".repeat(64)} horizon=16 control=${"d".repeat(64)} role=${role} phase=active`;
+  const active = (index, annotation) => ({ versionId: `version-${index}`, version: {
+    annotations: annotation === undefined ? {} : { "workers/message": annotation },
+    resources: { bindings: (configs[index].secrets?.required ?? []).map(name => ({ name, type: "secret_text" })) } } });
+  const read = (annotations) => { let calls = 0; return async (path) => {
+    assert.equal(path, `/protected/${calls}.jsonc`); const index = calls++; return active(index, annotations[index]); }; };
+  const paths = [0, 1, 2].map(index => `/protected/${index}.jsonc`);
+  assert.deepEqual(await readLivePredecessor(contract.workers, paths, configs,
+    read(contract.workers.map(({ role }) => message(role)))),
+  { predecessorVersions: ["version-0", "version-1", "version-2"], liveSources: [sourceSha, sourceSha, sourceSha] });
+  assert.deepEqual((await readLivePredecessor(contract.workers, paths, configs,
+    read([undefined, message("publisher"), "dashboard edit"]))).liveSources, [null, sourceSha, null]);
+  await assert.rejects(readLivePredecessor(contract.workers, paths, configs,
+    read([message("core"), "atrinik-delivery-v1 malformed", message("rendezvous")])), /annotation is malformed/u);
+  // A drifted secret inventory fails exactly as the deployment predecessor read does.
+  await assert.rejects(readLivePredecessor(contract.workers, paths, configs, async (path) => {
+    const value = active(Number(path.at(-7)), message("core"));
+    value.version.resources.bindings.push({ name: "UNEXPECTED", type: "secret_text" }); return value; }), /secret inventory drift/u);
 });

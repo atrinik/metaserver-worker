@@ -1777,6 +1777,20 @@ async function validateCheckedIn(contract) {
   return { paths, configs };
 }
 
+// Read-only predecessor capture for planning: the same readback validation as
+// deployment, returning private version IDs and each annotated source (null for
+// an unannotated API-managed version). A malformed delivery annotation throws.
+export async function readLivePredecessor(workers, configPaths, configs, read = readActive) {
+  const predecessorVersions = [];
+  const liveSources = [];
+  for (const [index, worker] of workers.entries()) {
+    const active = await read(configPaths[index]);
+    predecessorVersions.push(active.versionId);
+    liveSources.push(validateReadback(worker, configs[index], active, null, { exact: false })?.source ?? null);
+  }
+  return { predecessorVersions, liveSources };
+}
+
 export async function runDelivery({ target = "production", sourceRoot, mode = "deploy" } = {}) {
   if (deliveryRunning) fail("delivery engine is already running");
   if (!["development", "production"].includes(target) ||
@@ -1866,14 +1880,7 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
         fail("production plan account identity drift");
       // Read-only live predecessor: version IDs stay private to the caller,
       // which publishes only their digest. Deployment re-reads and fences it.
-      const predecessorVersions = [];
-      const liveSources = [];
-      for (const [index, worker] of contract.workers.entries()) {
-        const active = await readActive(protectedInputs.configPaths[index]);
-        predecessorVersions.push(active.versionId);
-        liveSources.push(validateReadback(worker, configs[index], active, null, { exact: false })?.source ?? null);
-      }
-      return { ...result, predecessorVersions, liveSources };
+      return { ...result, ...await readLivePredecessor(contract.workers, protectedInputs.configPaths, configs) };
     } finally { await rm(protectedInputs.directory, { recursive: true, force: true }); }
   }
 

@@ -11,11 +11,13 @@ const repository = "atrinik/metaserver-worker";
 const workflow = ".github/workflows/promote-production.yml";
 const checkWorkflow = ".github/workflows/check.yml";
 const developmentWorkflow = ".github/workflows/deploy-development.yml";
-// Only these completed main workflows may start a promotion. Semantic-release
-// publishes with the workflow token, which never emits a `release` event.
+// Only these completed main workflows may start a promotion, each with its own
+// event. Semantic-release publishes with the workflow token, which never emits a
+// `release` event; the draft finalizer is the manual publication path.
 const triggers = Object.freeze({
-  ".github/workflows/release.yml": "push",
-  [developmentWorkflow]: "workflow_run",
+  ".github/workflows/release.yml": Object.freeze(["push", "workflow_dispatch"]),
+  ".github/workflows/finalize-release-draft.yml": Object.freeze(["workflow_dispatch"]),
+  [developmentWorkflow]: Object.freeze(["workflow_run"]),
 });
 const shaPattern = /^[0-9a-f]{40}$/u;
 const digestPattern = /^[0-9a-f]{64}$/u;
@@ -35,7 +37,7 @@ const sourceStages = new Set(["event", "trigger", "evidence-read", "tag-resoluti
 const sourceCategories = new Set(["missing-credential", "transport", "http-rejected", "body-unavailable", "body-read",
   "body-too-large", "json-invalid", "predicate", "unknown"]);
 const sourceEndpoints = new Set(["repository", "main", "run", "latest-release", "tag", "source-ancestry",
-  "controller-ancestry", "source-checks", "development-runs", "development-jobs", "environment", "jobs", "approvals",
+  "controller-ancestry", "source-checks", "development-runs", "development-ancestry", "development-jobs", "environment", "jobs", "approvals",
   "operator-permission", "tag-object", "live-ancestry"]);
 const sourcePredicates = new Set(["input-fields", "input-coordinates", "trigger-context", "trigger-run",
   "execution-inputs", "run-identity", "release-provenance", "candidate-changed", "source-check", "development-acceptance",
@@ -90,7 +92,7 @@ export function validatePromotionTrigger(environment, event) {
     fail("requires a first-attempt protected main workflow_run", "trigger", "predicate", undefined, "trigger-context");
   const trigger = event.workflow_run;
   if (!trigger || typeof trigger !== "object" || !Object.hasOwn(triggers, trigger.path) ||
-      trigger.event !== triggers[trigger.path] || trigger.head_branch !== "main" ||
+      !triggers[trigger.path].includes(trigger.event) || trigger.head_branch !== "main" ||
       !shaPattern.test(trigger.head_sha ?? "") || !Number.isSafeInteger(trigger.id) || trigger.id < 1 ||
       trigger.repository?.full_name !== repository || trigger.head_repository?.full_name !== repository ||
       trigger.status !== "completed" || trigger.conclusion !== "success")
@@ -151,14 +153,18 @@ export function promotionReadiness({ evidence, sha, created }) {
     check.head_branch === "main" && check.head_sha === sha &&
     check.repository?.full_name === repository && check.head_repository?.full_name === repository &&
     check.status === "completed" && check.conclusion === "success" && completedBefore(check, created));
+  // DEV accepts only main's tip, so a later main commit can fence the release's own
+  // DEV run. The newest successful DEV delivery accepts the release when the
+  // release commit is that delivery's commit or one of its ancestors.
   const development = evidence.developmentRun;
   const accepted = Boolean(development) && development.path === developmentWorkflow &&
-    development.event === "workflow_run" && development.head_branch === "main" && development.head_sha === sha &&
+    development.event === "workflow_run" && development.head_branch === "main" && shaPattern.test(development.head_sha ?? "") &&
+    (development.head_sha === sha || ancestor(evidence.developmentComparison, sha)) &&
     development.repository?.full_name === repository && development.head_repository?.full_name === repository &&
     development.status === "completed" && development.conclusion === "success" && completedBefore(development, created) &&
     Array.isArray(evidence.developmentJobs) && evidence.developmentJobs.filter((job) => job.name === "deploy").length === 1 &&
     evidence.developmentJobs.some((job) => job.name === "deploy" && job.run_id === development.id &&
-      job.head_sha === sha && job.status === "completed" && job.conclusion === "success");
+      job.head_sha === development.head_sha && job.status === "completed" && job.conclusion === "success");
   return { checked, accepted, ready: checked && accepted };
 }
 
@@ -287,19 +293,24 @@ export async function readPromotionEvidence(environment, fetcher = fetch) {
     github("operator-permission", `/collaborators/${encodeURIComponent(run.actor.login)}/permission`),
     github("source-ancestry", `/compare/${sha}...main`),
     github("source-checks", `/actions/workflows/check.yml/runs?head_sha=${sha}&event=push&branch=main&status=success&per_page=100`),
-    github("development-runs", `/actions/workflows/deploy-development.yml/runs?head_sha=${sha}&branch=main&status=success&per_page=100`),
+    // Newest first; only the newest successful first-attempt DEV delivery counts.
+    github("development-runs", "/actions/workflows/deploy-development.yml/runs?branch=main&event=workflow_run&status=success&per_page=1"),
   ]);
   const checks = boundedPage(checkPage, "workflow_runs", "source-checks", "source-inventory");
-  const developmentRuns = boundedPage(developmentPage, "workflow_runs", "development-runs", "development-inventory");
   const jobs = boundedPage(jobPage, "jobs", "jobs", "jobs-inventory");
-  // Runs are newest first; DEV delivery is first-attempt only, so its newest
-  // successful run for this exact commit carries the deploy job to inspect.
-  const developmentRun = developmentRuns.find((value) => value.path === developmentWorkflow &&
-    value.head_sha === sha && Number.isSafeInteger(value.id) && value.id > 0 && value.run_attempt === 1) ?? null;
-  const developmentJobs = developmentRun ? boundedPage(await github("development-jobs",
-    `/actions/runs/${developmentRun.id}/attempts/1/jobs?per_page=100`), "jobs", "development-jobs", "development-inventory") : [];
+  if (!Array.isArray(developmentPage?.workflow_runs) || developmentPage.workflow_runs.length > 1 ||
+      !Number.isSafeInteger(developmentPage.total_count) || developmentPage.total_count < developmentPage.workflow_runs.length)
+    fail("development-runs inventory is incomplete", "inventory", "predicate", "development-runs", "development-inventory");
+  const newest = developmentPage.workflow_runs[0];
+  const developmentRun = newest && newest.path === developmentWorkflow && shaPattern.test(newest.head_sha ?? "") &&
+    Number.isSafeInteger(newest.id) && newest.id > 0 && newest.run_attempt === 1 ? newest : null;
+  const [developmentComparison, developmentJobPage] = developmentRun ? await Promise.all([
+    developmentRun.head_sha === sha ? null : github("development-ancestry", `/compare/${sha}...${developmentRun.head_sha}`),
+    github("development-jobs", `/actions/runs/${developmentRun.id}/attempts/1/jobs?per_page=100`),
+  ]) : [null, null];
+  const developmentJobs = developmentRun ? boundedPage(developmentJobPage, "jobs", "development-jobs", "development-inventory") : [];
   return { repo, branch, run, release, tagSha: sha, sourceComparison, controllerComparison, checks,
-    developmentRun, developmentJobs, protection, jobs, approvals, actorPermission };
+    developmentRun, developmentComparison, developmentJobs, protection, jobs, approvals, actorPermission };
 }
 
 async function readEventFile(environment, readEvent) {
@@ -320,6 +331,12 @@ export async function validatePromotionSource({ environment = process.env, fetch
   validatePromotionTrigger(environment, event);
   const expected = selectedCoordinates(environment);
   const evidence = await readPromotionEvidence(environment, fetcher);
+  // Before any credentialed step, a different latest release only supersedes
+  // this run: its own later run promotes it. A moved tag, and any change seen by
+  // a later authority fence, still fails closed.
+  const latest = validatePromotionSourceEvidence({ environment, event, evidence, now: now() });
+  if (expected && latest.tag !== expected.tag)
+    return { eligible: false, superseded: true, tag: expected.tag, sourceSha: expected.sha };
   const selected = validatePromotionSourceEvidence({ environment, event, evidence, expected, now: now() });
   const { ready, checked } = promotionReadiness({ evidence, ...selected });
   if (expected && !ready)
@@ -423,10 +440,11 @@ async function main() {
     fail("usage: production-promotion.mjs --dry-run|--plan|--execute|--validate-source");
   if (process.argv[2] === "--validate-source") {
     if (!process.env.GITHUB_OUTPUT) fail("GitHub step output path is missing", "output", "predicate", undefined, "output-path");
-    const { eligible, tag, sourceSha } = await validatePromotionSource();
+    const { eligible, superseded, tag, sourceSha } = await validatePromotionSource();
     try { await appendFile(process.env.GITHUB_OUTPUT, `eligible=${eligible}\ntag=${tag}\nsource_sha=${sourceSha}\n`); }
     catch { fail("GitHub step output write failed", "output", "unknown"); }
-    console.log(JSON.stringify({ outcome: eligible ? "release-selected" : "release-not-ready", tag, sourceSha }));
+    console.log(JSON.stringify({ outcome: eligible ? "release-selected" : superseded ? "release-superseded" : "release-not-ready",
+      tag, sourceSha }));
     return;
   }
   if (process.argv[2] === "--plan") {

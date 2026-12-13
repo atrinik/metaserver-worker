@@ -7,7 +7,7 @@ run-name: Promote latest release after ${{ github.event.workflow_run.name }} at 
 # selects the latest immutable stable release itself; there is no manual input.
 on:
   workflow_run:
-    workflows: [Semantic Release, Deploy development]
+    workflows: [Semantic Release, Finalize verified release draft, Deploy development]
     types: [completed]
     branches: [main]
 
@@ -103,24 +103,30 @@ jobs:
           ATRINIK_PROMOTION_TAG: ${{ needs.validate.outputs.tag }}
           ATRINIK_PROMOTION_SHA: ${{ needs.validate.outputs.source_sha }}
         run: node controller/scripts/production-promotion.mjs --validate-source
+      # A newer latest release supersedes this run cleanly; its own run promotes it.
       - name: Check out authenticated selected source
+        if: steps.source.outputs.eligible == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.source.outputs.source_sha }}
           path: selected
           persist-credentials: false
       - name: Select pinned npm
+        if: steps.source.outputs.eligible == 'true'
         run: npm install --global --ignore-scripts npm@11.16.0
       - name: Install integrity-pinned controller dependencies
+        if: steps.source.outputs.eligible == 'true'
         working-directory: controller
         run: npm ci --ignore-scripts
       - name: Install integrity-pinned selected dependencies
+        if: steps.source.outputs.eligible == 'true'
         working-directory: selected
         run: npm ci --ignore-scripts
       # Read-only: computes the deployable, configuration and migration digests
       # and the live predecessor digest that the promote step must match.
       - name: Plan promotion from protected inputs and live production
         id: plan
+        if: steps.source.outputs.eligible == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ATRINIK_DELIVERY_SOURCE_ROOT: ${{ github.workspace }}/selected
@@ -134,6 +140,7 @@ jobs:
           ATRINIK_PRODUCTION_RENDEZVOUS_CONFIG: ${{ secrets.ATRINIK_PRODUCTION_RENDEZVOUS_CONFIG }}
         run: node controller/scripts/production-promotion.mjs --plan
       - name: Verify authority and promote the planned cohort
+        if: steps.source.outputs.eligible == 'true'
         uses: ./controller/.github/actions/promote-production
         env:
           GITHUB_TOKEN: ${{ github.token }}

@@ -211,9 +211,11 @@ exist only as `production` environment secrets.
 
 ### Triggers and candidate selection
 
-The workflow runs only on `workflow_run` completion of `Semantic Release` (a
-`push` to `main`) or `Deploy development` (itself started by main-push `Check`)
-in this repository. There is no manual dispatch and no input.
+The workflow runs only on `workflow_run` completion on `main` of
+`Semantic Release` (a push, or its own dispatch), `Finalize verified release
+draft` (the manual draft-publication path) or `Deploy development` (itself
+started by main-push `Check`) in this repository. It has no dispatch and no
+input.
 
 Semantic-release publishes with the workflow token, which deliberately
 cannot start a `release` event, so release completion is observed through
@@ -222,12 +224,17 @@ cannot start a `release` event, so release completion is observed through
 candidate is eligible only when it is published, immutable, not a draft or
 prerelease, its tag resolves to a commit that is an ancestor of current main,
 that commit has a successful main-push `Check`, and DEV has already accepted
-it through a successful `Deploy development` run for that exact commit. A
+it. DEV delivers only main's tip, so a later main commit can fence the
+release's own DEV run: DEV acceptance is the newest successful first-attempt
+`Deploy development` run with a successful `deploy` job, whose commit is the
+release commit or a descendant of it. A
 release that is waiting on Check or DEV ends the run as a clean skip:
 whichever of those workflows completes later triggers another run. A draft
 left by the inactive publication gate is not yet the latest release, so the
 previous release stays the candidate. An integrity failure (mutable or
-prerelease latest release, moved tag, source not on main) fails the run.
+prerelease latest release, moved tag, source not on main) fails the run. A
+release cut on a maintenance branch that GitHub marks latest is not on main,
+so it fails closed until the next main release; none exist today.
 
 ### Plan, then promote exactly the plan
 
@@ -267,7 +274,13 @@ being the latest stable release; the immutable release, Check and DEV
 evidence above; and the production environment's protected-branch policy.
 Removing the environment's required reviewer is a separate GitHub settings
 change that follows merge of this controller. While a reviewer is still
-configured the controller keeps honoring it, so runs simply wait for approval.
+configured the controller keeps honoring it, so runs wait for approval; an
+approval later than the one-hour run freshness window fails that run, and the
+next main push tries again. The triggering actor must be a human collaborator
+with write access: a bot or merge-queue push fails closed. The resource policy
+secrets must no longer contain `productionBootstrap` (they did not when this
+controller merged: DEV deliveries and the v4.53–v4.66 promotions passed
+validation that rejects a stale record).
 
 ### Concurrency and ordering
 
@@ -286,7 +299,9 @@ writer that ran between plan and promote.
 A failed run never retries itself and reruns are rejected. The engine's
 existing recovery is unchanged: it stops before mutation on any fence, and a
 failed stage or canary leaves core circuits disabled and reports recovery
-`not-needed`, `proven` or `failed`. The next main push starts a fresh attempt
+`not-needed`, `proven` or `failed`. If a newer release becomes latest between
+the `validate` job and the promote job's re-authentication, the older run ends
+cleanly as `release-superseded` before any credentialed step. The next main push starts a fresh attempt
 with a fresh plan and predecessor; it promotes only the latest release, so the
 fix is a new release (fix forward). There is no rollback to an older tag through
 this workflow.
