@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { projectWorkerResources, validateResourcePolicy, parseResourcePolicy, resourcePolicyDigest,
-  validateResourceConfigurations, assertResourcePolicyLive, resourcePolicyReader } from "./delivery-resource-policy.mjs";
+  validateResourceConfigurations, assertResourcePolicyLive, resourcePolicyReader,
+  resourcePolicyFailureDiagnostic } from "./delivery-resource-policy.mjs";
+import { deliveryFailureRecord } from "./production-delivery.mjs";
 
 const accountId = "a".repeat(32);
 function fixture() {
@@ -220,4 +222,62 @@ test("a retired productionBootstrap record fails closed instead of granting tran
   policy.productionBootstrap = { schema: "production-core-and-callers-bootstrap-v1" };
   assert.throws(() => validateResourcePolicy(policy, "production", accountId), /schema drift/u);
   assert.throws(() => validateResourcePolicy(policy, "development", accountId), /schema drift/u);
+});
+
+async function rejection(promise) {
+  let caught;
+  await assert.rejects(promise, (error) => { caught = error; return true; });
+  return caught;
+}
+const evidence = { sourceSha: null, deployableDigest: null, failedRole: "preflight", completedRoles: [], recoveryOutcome: "not-needed" };
+
+test("live drift diagnostics name only the cohort, role and first differing field", async () => {
+  for (const [target, change, expected] of [
+    ["production", (o) => { o.get("atrinik-metaserver-development-publisher").settings.bindings.find((b) => b.name === "PUBLISH_ENABLED").text = "SECRET-VALUE"; },
+      { environment: "development", role: "publisher", field: "variables" }],
+    ["development", (o) => { o.get("atrinik-metaserver-rendezvous").settings.bindings.push({ type: "secret_text", name: "SECRET_NAME" }); },
+      { environment: "production", role: "rendezvous", field: "secrets" }],
+    ["production", (o) => { o.get("atrinik-metaserver").settings.bindings.find((b) => b.type === "d1").id = "SECRET-ID"; },
+      { environment: "production", role: "core", field: "resources" }],
+  ]) {
+    const { policy, observed } = fixture(); change(observed);
+    const error = await rejection(assertResourcePolicyLive(policy, { target, accountId,
+      readWorker: async (_account, name) => observed.get(name) }));
+    assert.deepEqual(resourcePolicyFailureDiagnostic(error), { check: "fresh provider resource inventory drift", ...expected });
+    const record = deliveryFailureRecord(new Error("wrapper", { cause: error }), evidence);
+    assert.equal(record.reason, "delivery-resource-policy-rejected");
+    assert.deepEqual(record.resourcePolicy, { check: "fresh provider resource inventory drift", ...expected });
+    assert.doesNotMatch(JSON.stringify(record), /SECRET/u);
+  }
+});
+
+test("unrecognized live bindings keep their check and gain the cohort coordinates", async () => {
+  const { policy, observed } = fixture();
+  observed.get("atrinik-metaserver-publisher").settings.bindings.push({ type: "kv_namespace", name: "SECRET", namespace_id: "SECRET" });
+  const error = await rejection(assertResourcePolicyLive(policy, { target: "development", accountId,
+    readWorker: async (_account, name) => observed.get(name) }));
+  assert.deepEqual(resourcePolicyFailureDiagnostic(error),
+    { check: "unrecognized live binding authority", environment: "production", role: "publisher" });
+});
+
+test("rejected reads report the endpoint, cohort, role and HTTP status without provider text", async () => {
+  const { policy } = fixture();
+  const reader = resourcePolicyReader({ ATRINIK_DELIVERY_RESOURCE_READ_TOKEN: "SECRET-TOKEN" },
+    async (url) => new URL(url).pathname.endsWith("/settings") ? new Response("SECRET provider body", { status: 403 })
+      : Response.json({ success: true, result: [], result_info: { count: 0 } }));
+  const error = await rejection(assertResourcePolicyLive(policy, { target: "production", accountId, readWorker: reader }));
+  assert.deepEqual(resourcePolicyFailureDiagnostic(error), { check: "resource readback rejected",
+    environment: "production", role: "core", endpoint: "settings", httpStatus: 403 });
+  assert.doesNotMatch(JSON.stringify(deliveryFailureRecord(error, evidence)), /SECRET/u);
+});
+
+test("diagnostics never invoke getters and ignore unbranded or forged errors", () => {
+  let reads = 0;
+  const hostile = new Proxy({}, { get() { reads++; throw new Error("SECRET"); },
+    getOwnPropertyDescriptor() { reads++; return undefined; } });
+  assert.equal(resourcePolicyFailureDiagnostic(hostile), null);
+  assert.equal(resourcePolicyFailureDiagnostic(new Error("SECRET")), null);
+  assert.equal(resourcePolicyFailureDiagnostic({ check: "forged" }), null);
+  assert.equal(deliveryFailureRecord(new Error("SECRET"), evidence).resourcePolicy, undefined);
+  assert.equal(reads, 1);
 });

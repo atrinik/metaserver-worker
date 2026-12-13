@@ -400,6 +400,16 @@ alone is not application acceptance.
 
 ## Failure and recovery
 
+A `delivery-resource-policy-rejected` record also carries a closed
+`resourcePolicy` object: the fixed check that failed (for example
+`fresh provider resource inventory drift` or `resource readback rejected`) and,
+where known, the cohort `environment`, `role`, the first differing inventory
+`field` (`resources`, `services`, `origins`, `variables`, `routes`, `secrets`),
+the read `endpoint` (`settings`, `routes`, `domains`) and `httpStatus`. It never
+contains a value, identifier, token or provider text. A drift in a non-target
+cohort's `variables` means the private policy's pinned plaintext for that
+cohort no longer matches live state and needs a reviewed policy refresh.
+
 A pending/divergent schema, drifted binding/secret/domain, wrong account, stale
 source, unmatched predecessor or ambiguous write stops mutation. Preserve
 owner-only phase and version evidence. A failed stage/canary must retain or

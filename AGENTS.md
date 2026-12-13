@@ -99,8 +99,10 @@
   mutation. Wrangler and other processes/clients are outside this local budget;
   headroom is not proof of global quota safety. Private reconciliation uses its
   own shared scheduler and retains its existing command timeout. Failure
-  records expose only branded closed reasons; never reflect provider text,
-  error getters, private identities, URLs, headers or credentials.
+  records expose only branded closed reasons, plus for resource-policy failures
+  the fixed check message, cohort environment, role, first differing field,
+  read endpoint and HTTP status; never reflect provider text, values, error
+  getters, private identities, URLs, headers or credentials.
 - The one-use `productionBootstrap` transition completed in October 2026 and its
   code (caller-retirement PATCH, provider qualification, encrypted recovery
   artifacts) is removed. A resource policy containing `productionBootstrap`
