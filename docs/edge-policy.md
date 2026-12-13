@@ -327,6 +327,25 @@ Service Binding; when disabled, the
 exact `503` and retry value prove the intended closed edge. It never requires
 a WAF exception, private credential, or publication write.
 
+Both automatic delivery canaries (`scripts/dynamic_edge_canary.py`) make at
+most three attempts, each on a fresh connection, after 0.5 and 1 second
+backoffs. Only an attempt that times out, is reset, refused or aborted, is
+closed during the TLS handshake, is cut short in chunked framing, or receives a
+`5xx` other than the expected status is retried; the expected disabled-circuit
+`503` proof is never retried. A retry starts only if at least 0.25 seconds
+remain before the 30 second probe deadline after its backoff, and its 10 second
+socket timeout is clipped to that deadline. Socket timeouts apply to each
+connect and read, not to a whole response; the delivery engine's 120 second
+command timeout remains the outer bound. Each retry prints one warning to
+standard error that names only the error class or HTTP status. Any other
+response, including a wrong `4xx`, a header or body mismatch or an oversized
+body, and any DNS, TLS verification or protocol error, fails on its first
+occurrence. Repeating a probe changes no state: the rendezvous `GET` carries no
+credential, and the publisher `POST` is rejected for its invalid signature
+before any write. After a production promotion, a failed canary still leaves
+the core circuits disabled; the retry only keeps one dropped request from
+failing the canary.
+
 ## Per-host staged HSTS
 
 Only after the exact HTTPS host has stable TLS, a rehearsed circuit/domain
