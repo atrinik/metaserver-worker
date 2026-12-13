@@ -78,7 +78,10 @@
   `ATRINIK_DELIVERY_RESOURCE_READ_TOKEN`. The bounded private policy pins exact
   resource ownership/configuration for PROD, DEV and any provisioned live-review
   cohort. Re-read every cohort at each engine phase and private reconciliation;
-  reject binding/resource/configuration drift. Bind the resource-policy digest
+  reject resource, service, origin, route and secret-name drift. General
+  plaintext variables are compared for no cohort: each cohort's own delivery
+  verifies them exactly, and cross-pinning them let one environment's release
+  block the other's delivery. Bind the resource-policy digest
   into the approved deployable digest. Target public callers must have zero
   provider secrets; pin unchanged non-target legacy secret names without cleanup
   authority. Provider readback exposes names, never secret values: disjoint key

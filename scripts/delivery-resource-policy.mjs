@@ -220,7 +220,10 @@ export function validateResourceConfigurations(policy, target, configs) {
 }
 // Target plaintext is authorized by the complete delivery configuration and checked
 // against exact staged/active readback by the engine. The resource policy still
-// pins its origins, resources and secret names, plus every non-target plaintext value.
+// pins its origins, resources and secret names. Every cohort's general plaintext
+// is owned by that cohort's own delivery configuration and verified exactly by
+// its own engine; pinning it from another environment would couple deliveries,
+// so a release that adds or renames a variable could block the other one.
 function withoutVariables(worker) {
   const { variables: _variables, ...rest } = worker;
   return rest;
@@ -246,7 +249,8 @@ export async function assertResourcePolicyLive(policy, { target, accountId, read
         throw error;
       }
       const expected = normalizeWorker(worker);
-      const compared = cohort.environment === target ? [withoutVariables(actual), withoutVariables(expected)] : [actual, expected];
+      // Origins (public hostnames) stay pinned for every cohort through `origins`.
+      const compared = [withoutVariables(actual), withoutVariables(expected)];
       if (!same(...compared))
         fail("fresh provider resource inventory drift", { ...at,
           field: [...diagnosticFields].find((key) => !same(compared[0][key], compared[1][key])) });

@@ -185,16 +185,34 @@ test("public domains filtering proves ownership and uses filtered count rather t
     domains: [{ ...live.domains[0], service: "atrinik-metaserver-publisher" }] }), /domain-only/u);
 });
 
+// Each cohort's own delivery verifies its plaintext; another environment's
+// release adding, renaming or changing a variable must not block this one.
 for (const target of ["development", "production"]) {
-  for (const change of ["modify", "add", "remove"]) test(`${target} rejects non-target plaintext ${change}`, async () => {
+  for (const change of ["modify", "add", "remove", "rename"]) test(`${target} tolerates non-target plaintext ${change}`, async () => {
     const { policy, observed } = fixture();
     const other = policy.cohorts.find(c => c.environment !== target);
     const bindings = observed.get(other.workers[0].name).settings.bindings;
-    if (change === "modify") bindings.find(b => b.name === "PUBLISH_ENABLED").text = "true";
-    if (change === "add") bindings.push({ type: "plain_text", name: "SOURCE_TAG_KEY_ID_CURRENT", text: "unexpected" });
-    if (change === "remove") bindings.splice(bindings.findIndex(b => b.name === "PUBLISH_ENABLED"), 1);
-    await assert.rejects(assertResourcePolicyLive(policy, { target, accountId,
-      readWorker: async (_account, name) => observed.get(name) }), /provider.*drift/);
+    const index = bindings.findIndex(b => b.name === "PUBLISH_ENABLED");
+    if (change === "modify") bindings[index].text = "true";
+    if (change === "add") bindings.push({ type: "plain_text", name: "RENDEZVOUS_SERVER_HOURLY_LIMIT", text: "16" });
+    if (change === "remove") bindings.splice(index, 1);
+    if (change === "rename") bindings[index] = { ...bindings[index], name: "PUBLISH_HOURLY_ENABLED" };
+    await assertResourcePolicyLive(policy, { target, accountId, readWorker: async (_account, name) => observed.get(name) });
+  });
+  test(`${target} still pins non-target origins, services, secrets and resources`, async () => {
+    for (const [index, change] of [
+      [0, (bindings) => { bindings.find(b => b.name === "CLASSIC_DIRECTORY_PUBLIC_ORIGIN").text = "https://drift.invalid"; }],
+      [0, (bindings) => { bindings.splice(bindings.findIndex(b => b.name === "CLASSIC_DIRECTORY_PUBLIC_ORIGIN"), 1); }],
+      [1, (bindings) => { bindings.push({ type: "plain_text", name: "CLASSIC_DIRECTORY_PUBLIC_ORIGIN", text: "https://classic.production.invalid" }); }],
+      [1, (bindings) => { bindings.find(b => b.type === "service").entrypoint = "RendezvousCoordinator"; }],
+      [0, (bindings) => { bindings.push({ type: "secret_text", name: "NEW_SECRET" }); }],
+      [0, (bindings) => { bindings.find(b => b.type === "d1").id = "other-database"; }],
+    ]) {
+      const { policy, observed } = fixture();
+      change(observed.get(policy.cohorts.find(c => c.environment !== target).workers[index].name).settings.bindings);
+      await assert.rejects(assertResourcePolicyLive(policy, { target, accountId,
+        readWorker: async (_account, name) => observed.get(name) }), /provider.*drift/);
+    }
   });
 }
 test("target plaintext follows delivery config while missing policy inventories fail closed", () => {
@@ -205,7 +223,7 @@ test("target plaintext follows delivery config while missing policy inventories 
   assert.throws(() => validateResourcePolicy(policy, "development", accountId), /schema/);
 });
 
-test("target staged circuits may change while origin and non-target plaintext stay pinned", async () => {
+test("target staged circuits may change while origins stay pinned", async () => {
   const { policy, observed, configs } = fixture();
   observed.get("atrinik-metaserver-development").settings.bindings.find(b => b.name === "PUBLISH_ENABLED").text = "true";
   configs[0].vars.PUBLISH_ENABLED = "true";
@@ -233,8 +251,8 @@ const evidence = { sourceSha: null, deployableDigest: null, failedRole: "preflig
 
 test("live drift diagnostics name only the cohort, role and first differing field", async () => {
   for (const [target, change, expected] of [
-    ["production", (o) => { o.get("atrinik-metaserver-development-publisher").settings.bindings.find((b) => b.name === "PUBLISH_ENABLED").text = "SECRET-VALUE"; },
-      { environment: "development", role: "publisher", field: "variables" }],
+    ["production", (o) => { o.get("atrinik-metaserver-development").settings.bindings.find((b) => b.name === "CLASSIC_DIRECTORY_PUBLIC_ORIGIN").text = "https://SECRET.invalid"; },
+      { environment: "development", role: "core", field: "origins" }],
     ["development", (o) => { o.get("atrinik-metaserver-rendezvous").settings.bindings.push({ type: "secret_text", name: "SECRET_NAME" }); },
       { environment: "production", role: "rendezvous", field: "secrets" }],
     ["production", (o) => { o.get("atrinik-metaserver").settings.bindings.find((b) => b.type === "d1").id = "SECRET-ID"; },
