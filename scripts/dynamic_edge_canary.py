@@ -86,15 +86,23 @@ def exchange(
     body: bytes | None,
     headers: dict[str, str],
     timeout: float,
+    expected_status: int,
 ) -> Exchange:
-    """Send one request on a fresh connection and read a bounded response."""
+    """Send one request on a fresh connection and read a bounded response.
+
+    Edge error pages are larger than any proof, so an oversized retryable 5xx
+    keeps only its bounded prefix and is retried; it can never pass the
+    validator. Any other oversized response fails on first occurrence.
+    """
     connection = http.client.HTTPSConnection(host, timeout=timeout)
     try:
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         response_body = response.read(MAXIMUM_RESPONSE_BYTES + 1)
         if len(response_body) > MAXIMUM_RESPONSE_BYTES:
-            raise RuntimeError(f"{role} canary response exceeds the bound")
+            if not retryable_status(response.status, expected_status):
+                raise RuntimeError(f"{role} canary response exceeds the bound")
+            response_body = response_body[:MAXIMUM_RESPONSE_BYTES]
         return Exchange(
             status=response.status,
             headers={name: response.getheader(name) for name in CHECKED_HEADERS},
@@ -138,7 +146,8 @@ def send_with_retry(
         failure: BaseException | None = None
         try:
             result = exchange(
-                role, host, method, path, body, headers, request_timeout
+                role, host, method, path, body, headers, request_timeout,
+                expected_status,
             )
         except (OSError, http.client.HTTPException) as error:
             if not transient_transport_error(error):

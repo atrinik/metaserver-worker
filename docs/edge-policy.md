@@ -336,11 +336,12 @@ closed during the TLS handshake, is cut short in chunked framing, or receives a
 remain before the 30 second probe deadline after its backoff, and its 10 second
 socket timeout is clipped to that deadline. Socket timeouts apply to each
 connect and read, not to a whole response; the delivery engine's 120 second
-command timeout remains the outer bound. Each retry prints one warning to
-standard error that names only the error class or HTTP status. Any other
-response, including a wrong `4xx`, a header or body mismatch or an oversized
-body, and any DNS, TLS verification or protocol error, fails on its first
-occurrence. Repeating a probe changes no state: the rendezvous `GET` carries no
+command timeout remains the outer bound. A retryable `5xx` larger than the
+1 KiB response bound (such as an edge error page) keeps only its bounded
+prefix and is retried. Each retry prints one warning to standard error that
+names only the error class or HTTP status. Any other response, including a
+wrong `4xx`, a header or body mismatch or any other oversized body, and any
+DNS, TLS verification or protocol error, fails on its first occurrence. Repeating a probe changes no state: the rendezvous `GET` carries no
 credential, and the publisher `POST` is rejected for its invalid signature
 before any write. After a production promotion, a failed canary still leaves
 the core circuits disabled; the retry only keeps one dropped request from

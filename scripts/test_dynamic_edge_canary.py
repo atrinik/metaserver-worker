@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
+import re
 import socket
 import ssl
 import unittest
@@ -322,11 +324,96 @@ class DynamicEdgeCanaryRetryTest(unittest.TestCase):
                 self.assert_fresh_closed_connections(1)
                 self.assertEqual(clock.sleeps, [])
 
-    def test_oversized_response_fails_without_retry(self) -> None:
-        clock = scripted(status_response(502, b"x" * 2_048), FakeResponse())
-        with self.assertRaisesRegex(RuntimeError, "exceeds the bound"):
+    def test_oversized_edge_error_page_is_retried(self) -> None:
+        clock = scripted(status_response(502, b"<html>" * 1_000), FakeResponse())
+        result, warnings = self.probe(clock)
+        self.assertEqual(result["outcome"], "pass")
+        self.assert_fresh_closed_connections(2)
+        self.assertIn("HTTP 502; retrying", warnings)
+
+    def test_final_oversized_edge_error_page_fails_as_a_closed_result(self) -> None:
+        clock = scripted(*(status_response(520, b"x" * 4_096) for _ in range(3)))
+        with self.assertRaisesRegex(RuntimeError, "returned a closed result"):
             self.probe(clock)
-        self.assert_fresh_closed_connections(1)
+        self.assert_fresh_closed_connections(3)
+
+    def test_oversized_nonretryable_response_fails_without_retry(self) -> None:
+        for response, circuit in (
+            (status_response(401, b"x" * 2_048), "enabled"),
+            (status_response(503, b"x" * 2_048), "disabled"),
+        ):
+            with self.subTest(status=response.status):
+                clock = scripted(response, FakeResponse())
+                with self.assertRaisesRegex(RuntimeError, "exceeds the bound"):
+                    self.probe(clock, "publisher", circuit)
+                self.assert_fresh_closed_connections(1)
+
+    def test_handshake_eof_disconnect_and_truncated_chunks_are_retried(self) -> None:
+        class TruncatedResponse(FakeResponse):
+            def read(self, maximum: int) -> bytes:
+                raise http.client.IncompleteRead(b'{"err', 10)
+
+        for failure in (
+            ssl.SSLEOFError("handshake closed"),
+            http.client.RemoteDisconnected("closed"),
+            TruncatedResponse(),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                clock = scripted(failure, FakeResponse())
+                result, _ = self.probe(clock)
+                self.assertEqual(result["outcome"], "pass")
+                self.assert_fresh_closed_connections(2)
+
+    def test_no_backoff_starts_once_the_deadline_has_no_room(self) -> None:
+        for outcome in (TimeoutError("stall"), status_response(502)):
+            with self.subTest(outcome=type(outcome).__name__):
+                clock = scripted(outcome, FakeResponse())
+                original = FakeConnection.__init__
+
+                def stall(connection, host, timeout):  # noqa: ANN001
+                    original(connection, host, timeout)
+                    clock.value += 29.6
+
+                with mock.patch.object(FakeConnection, "__init__", stall):
+                    if isinstance(outcome, BaseException):
+                        with self.assertRaisesRegex(RuntimeError, "after 1 attempt"):
+                            self.probe(clock)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "closed result"):
+                            self.probe(clock)
+                self.assertEqual(clock.sleeps, [])
+                self.assert_fresh_closed_connections(1)
+
+    def test_retry_warnings_never_look_like_engine_diagnostics(self) -> None:
+        # Mirrors of production-delivery.mjs diagnosticLinePattern and
+        # providerErrorCodePattern: a warning must match neither.
+        diagnostic = re.compile(
+            r"(?:✘|\[\s*error\s*\]|\berror\s*[:]|\bfatal\s*[:]|"
+            r"\b(?:unauthori[sz]ed|forbidden|permission|authentication|not found)\b|"
+            r"\b(?:could not|cannot|must match|requires|failed to|invalid)\b)",
+            re.IGNORECASE,
+        )
+        provider = re.compile(
+            r"(?:\b(?:code|status(?:\s+code)?|http)\s*[:=]\s*)(\d{3,6})\b",
+            re.IGNORECASE,
+        )
+        warnings = []
+        for role in ("publisher", "rendezvous"):
+            for outcome in (
+                TimeoutError("x"), ConnectionResetError("x"),
+                ssl.SSLEOFError("x"), status_response(502), status_response(599),
+            ):
+                success = (
+                    FakeResponse() if role == "publisher"
+                    else status_response(404, b"Server is offline\n")
+                )
+                clock = scripted(outcome, success)
+                warnings.append(self.probe(clock, role)[1])
+        self.assertEqual(len(warnings), 10)
+        for warning in warnings:
+            self.assertTrue(warning.startswith("warning: "), warning)
+            self.assertIsNone(diagnostic.search(warning), warning)
+            self.assertIsNone(provider.search(warning), warning)
 
 
 if __name__ == "__main__":
