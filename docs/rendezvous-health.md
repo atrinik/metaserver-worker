@@ -75,6 +75,19 @@ The status values are deliberately conservative:
 
 - `healthy` requires a fresh positive observation: an authenticated server
   admission, a completed session, or a passing end-to-end canary.
+
+A Classic server holds one long-lived authenticated control, and its
+hibernated pings never wake the room, so after its admission the aggregate
+would otherwise go stale while rendezvous keeps working. Each authenticated
+`GET` therefore first asks the rooms of at most 16 recently listed, non-denied
+`classic-v3` servers (newest first, 2-second deadline each) whether one holds
+an open, current server control. If any does, the read records one
+authenticated admission before answering, so `recent_authenticated_admissions`
+counts admissions plus live-control observations. The room answers only a
+boolean; no room, server, connection or control identity leaves it. A failed or
+slow probe leaves the aggregate unchanged and never changes the read's outcome,
+and an unauthorized request probes nothing. The `rendezvous-health-v1` schema
+is unchanged.
 - `failed` is reserved for an explicitly failed route/control/admission canary.
 - `stale` means the last source observation is outside the freshness window.
 - `no_usable_observation` covers an empty aggregate, malformed persisted state,

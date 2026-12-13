@@ -7,6 +7,10 @@ import {
 import type { RendezvousTerminalOutcome } from "./rendezvous-contract";
 import { normalizeRendezvousTerminalOutcome } from "./rendezvous-metrics";
 import { constantTimeEqual } from "./protocol";
+import {
+  rendezvousCoordinatorConfiguration,
+  type RendezvousCoordinatorConfigurationInput,
+} from "./config";
 
 export const RENDEZVOUS_HEALTH_SCHEMA = "rendezvous-health-v1";
 export const INTERNAL_RENDEZVOUS_HEALTH_URL =
@@ -278,14 +282,71 @@ ON CONFLICT(singleton) DO UPDATE SET
 
 export class RendezvousHealth extends WorkerEntrypoint<CoreEnv> {
   async fetch(request: Request): Promise<Response> {
-    return handleRendezvousHealthRequest(request, this.env);
+    const env = this.env;
+    return handleRendezvousHealthRequest(request, env, currentTimestamp(),
+      (now) => observeLiveRendezvousControl(env, now));
   }
+}
+
+// At most this many recently listed servers are probed per health read, each
+// bounded by its own deadline; the read itself never depends on a probe.
+export const RENDEZVOUS_HEALTH_MAX_PROBED_SERVERS = 16;
+export const RENDEZVOUS_HEALTH_PROBE_TIMEOUT_MS = 2_000;
+
+interface LiveControlRoom {
+  hasLiveServerControl(): Promise<boolean>;
+}
+
+/**
+ * A server that holds a long-lived authenticated control produces no new
+ * admission, and its hibernated pings never wake the room. Ask the rooms of
+ * recently listed, non-denied Classic servers whether one holds a current
+ * control; a live control counts as a fresh authenticated admission.
+ */
+export async function observeLiveRendezvousControl(
+  env: Pick<CoreEnv, "DB" | "RENDEZVOUS"> & RendezvousCoordinatorConfigurationInput,
+  now: number,
+  openRoom: (serverId: string) => LiveControlRoom =
+    (serverId) => env.RENDEZVOUS.getByName(serverId) as unknown as LiveControlRoom,
+  timeoutMs = RENDEZVOUS_HEALTH_PROBE_TIMEOUT_MS,
+): Promise<boolean> {
+  const { listingTtlSeconds } = rendezvousCoordinatorConfiguration(env);
+  const rows = await env.DB.prepare(
+    `SELECT presence.server_id AS server_id
+       FROM server_presence presence
+      WHERE presence.profile='classic-v3' AND presence.last_seen>?
+        AND NOT EXISTS(SELECT 1 FROM server_denials WHERE server_id=presence.server_id)
+      ORDER BY presence.last_seen DESC
+      LIMIT ?`,
+  ).bind(now - listingTtlSeconds, RENDEZVOUS_HEALTH_MAX_PROBED_SERVERS)
+    .all<{ server_id: string }>();
+  const probes = (rows.results ?? [])
+    .filter((row) => /^[0-9a-f]{64}$/u.test(row.server_id))
+    .map(async (row) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          openRoom(row.server_id).hasLiveServerControl(),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), timeoutMs);
+          }),
+        ]) === true;
+      } catch {
+        return false;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    });
+  const live = (await Promise.all(probes)).some(Boolean);
+  if (live) await recordRendezvousAuthenticatedAdmission(env.DB, now);
+  return live;
 }
 
 export async function handleRendezvousHealthRequest(
   request: Request,
   env: Pick<CoreEnv, "DB" | "RENDEZVOUS_HEALTH_EXPORT_TOKEN">,
   now = currentTimestamp(),
+  observeLiveControl?: (now: number) => Promise<unknown>,
 ): Promise<Response> {
   if (!isExactHealthRequest(request) ||
       !await isAuthorizedHealthRequest(request, env.RENDEZVOUS_HEALTH_EXPORT_TOKEN)) {
@@ -295,6 +356,11 @@ export async function handleRendezvousHealthRequest(
   if (request.method === "GET") {
     if (request.body !== null) {
       return fixedHealthError(400, "Malformed health request\n");
+    }
+    // Best-effort and after authentication: a failed probe leaves the
+    // aggregate unchanged and never changes the read's own outcome.
+    if (observeLiveControl !== undefined) {
+      try { await observeLiveControl(now); } catch { /* aggregate unchanged */ }
     }
     try {
       return jsonHealthResponse(await readRendezvousHealthSnapshot(env.DB, now));

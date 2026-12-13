@@ -3868,3 +3868,24 @@ describe("RendezvousRoom hibernation, expiry, and privacy", () => {
     closeForCleanup(client, server);
   });
 });
+
+describe("RendezvousRoom private live-control probe", () => {
+  it("reports only whether a current authenticated server control is open", async () => {
+    const stub = room("live-control-probe");
+    await expect(stub.hasLiveServerControl()).resolves.toBe(false);
+    const server = await connect(stub, "server");
+    await expect(stub.hasLiveServerControl()).resolves.toBe(true);
+    closeForCleanup(server);
+    await closeRoomServersForCleanup(stub);
+    await expect(stub.hasLiveServerControl()).resolves.toBe(false);
+  });
+
+  it("ignores retired or closed controls", async () => {
+    const stub = room("live-control-retired");
+    const controlId = crypto.randomUUID();
+    await injectCurrentServer(stub, controlId, Date.now());
+    await expect(stub.hasLiveServerControl()).resolves.toBe(true);
+    await disconnectInjectedServer(stub, controlId, "Test retirement");
+    await expect(stub.hasLiveServerControl()).resolves.toBe(false);
+  });
+});
