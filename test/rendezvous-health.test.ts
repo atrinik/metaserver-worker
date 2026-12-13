@@ -405,3 +405,31 @@ describe("rendezvous health live-control probe", () => {
     expect(await failing.text()).not.toContain("SECRET");
   });
 });
+
+describe("rendezvous health probe never masks fresh evidence", () => {
+  const read = () => new Request(INTERNAL_RENDEZVOUS_HEALTH_URL, {
+    headers: { Authorization: `Bearer ${TOKEN}` } });
+  const healthEnv = () => ({ DB: env.DB, RENDEZVOUS_HEALTH_EXPORT_TOKEN: TOKEN });
+
+  it("keeps a fresh failed canary failed across the window boundary", async () => {
+    await recordRendezvousHealthCanary(env.DB, { type: "route", route: "failed",
+      authenticatedControl: "not_observed", recentAdmission: "not_observed" }, NOW);
+    let probes = 0;
+    const later = NOW + 299;
+    const response = await handleRendezvousHealthRequest(read(), healthEnv(), later,
+      async (now) => { probes += 1; await recordRendezvousAuthenticatedAdmission(env.DB, now); });
+    expect(probes).toBe(0);
+    expect(await response.json()).toMatchObject({ status: "failed", reason: "canary_failed" });
+  });
+
+  it("probes a stale aggregate and reports the live control as healthy", async () => {
+    await recordRendezvousAuthenticatedAdmission(env.DB, NOW);
+    let probes = 0;
+    const later = NOW + RENDEZVOUS_HEALTH_FRESHNESS_SECONDS + 1;
+    const response = await handleRendezvousHealthRequest(read(), healthEnv(), later,
+      async (now) => { probes += 1; await recordRendezvousAuthenticatedAdmission(env.DB, now); });
+    expect(probes).toBe(1);
+    expect(await response.json()).toMatchObject({ status: "healthy", reason: "authenticated_admission",
+      freshness: { state: "fresh" } });
+  });
+});

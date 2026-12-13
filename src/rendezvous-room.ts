@@ -657,9 +657,13 @@ export class RendezvousRoom extends DurableObject<CoreEnv> {
   async hasLiveServerControl(): Promise<boolean> {
     await this.initialized;
     if (this.initializationFailed || this.teardownRecoveryRequired) return false;
-    return this.ctx.getWebSockets("server").some((socket) =>
-      socket.readyState === WebSocket.OPEN &&
-      readServerAttachment(socket)?.current === true);
+    // Same predicate as currentOpenServers(), without its teardown retries.
+    return this.ctx.getWebSockets("server").some((socket) => {
+      if (socket.readyState !== WebSocket.OPEN) return false;
+      const attachment = readServerAttachment(socket);
+      return attachment?.current === true &&
+        attachment.generation === this.currentGeneration;
+    });
   }
 
   async alarm(): Promise<void> {

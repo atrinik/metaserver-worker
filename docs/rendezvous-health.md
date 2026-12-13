@@ -78,12 +78,17 @@ The status values are deliberately conservative:
 
 A Classic server holds one long-lived authenticated control, and its
 hibernated pings never wake the room, so after its admission the aggregate
-would otherwise go stale while rendezvous keeps working. Each authenticated
-`GET` therefore first asks the rooms of at most 16 recently listed, non-denied
-`classic-v3` servers (newest first, 2-second deadline each) whether one holds
-an open, current server control. If any does, the read records one
+would otherwise go stale while rendezvous keeps working. When the aggregate
+holds no fresh observation, an authenticated `GET` therefore first asks the
+rooms of at most 16 recently listed, non-denied `classic-v3` servers (newest
+first, 2-second deadline each) whether one holds an open socket for a current,
+current-generation server control. If any does, the read records one
 authenticated admission before answering, so `recent_authenticated_admissions`
-counts admissions plus live-control observations. The room answers only a
+counts admissions plus live-control observations. A fresh aggregate is never
+probed, so a probe can never replace a fresh failed canary or session counts.
+An open socket is not proof of a working peer: a vanished peer stays open until
+the runtime notices. With more than 16 listed servers, a rarely republishing
+server may be outside the probed set, which reads as stale, never as healthy. The room answers only a
 boolean; no room, server, connection or control identity leaves it. A failed or
 slow probe leaves the aggregate unchanged and never changes the read's outcome,
 and an unauthorized request probes nothing. The `rendezvous-health-v1` schema

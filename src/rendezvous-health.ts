@@ -358,9 +358,14 @@ export async function handleRendezvousHealthRequest(
       return fixedHealthError(400, "Malformed health request\n");
     }
     // Best-effort and after authentication: a failed probe leaves the
-    // aggregate unchanged and never changes the read's own outcome.
+    // aggregate unchanged and never changes the read's own outcome. Probe only
+    // when the aggregate holds no fresh evidence: a probe write that starts a
+    // new window would otherwise erase a fresh failed canary or session counts.
     if (observeLiveControl !== undefined) {
-      try { await observeLiveControl(now); } catch { /* aggregate unchanged */ }
+      try {
+        const current = await readRendezvousHealthSnapshot(env.DB, now);
+        if (current.freshness.state !== "fresh") await observeLiveControl(now);
+      } catch { /* aggregate unchanged */ }
     }
     try {
       return jsonHealthResponse(await readRendezvousHealthSnapshot(env.DB, now));
