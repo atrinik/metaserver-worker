@@ -78,7 +78,10 @@
   `ATRINIK_DELIVERY_RESOURCE_READ_TOKEN`. The bounded private policy pins exact
   resource ownership/configuration for PROD, DEV and any provisioned live-review
   cohort. Re-read every cohort at each engine phase and private reconciliation;
-  reject binding/resource/configuration drift. Bind the resource-policy digest
+  reject resource, service, origin, route and secret-name drift. General
+  plaintext variables are compared for no cohort: each cohort's own delivery
+  verifies them exactly, and cross-pinning them let one environment's release
+  block the other's delivery. Bind the resource-policy digest
   into the approved deployable digest. Target public callers must have zero
   provider secrets; pin unchanged non-target legacy secret names without cleanup
   authority. Provider readback exposes names, never secret values: disjoint key
@@ -99,8 +102,10 @@
   mutation. Wrangler and other processes/clients are outside this local budget;
   headroom is not proof of global quota safety. Private reconciliation uses its
   own shared scheduler and retains its existing command timeout. Failure
-  records expose only branded closed reasons; never reflect provider text,
-  error getters, private identities, URLs, headers or credentials.
+  records expose only branded closed reasons, plus for resource-policy failures
+  the fixed check message, cohort environment, role, first differing field,
+  read endpoint and HTTP status; never reflect provider text, values, error
+  getters, private identities, URLs, headers or credentials.
 - The one-use `productionBootstrap` transition completed in October 2026 and its
   code (caller-retirement PATCH, provider qualification, encrypted recovery
   artifacts) is removed. A resource policy containing `productionBootstrap`

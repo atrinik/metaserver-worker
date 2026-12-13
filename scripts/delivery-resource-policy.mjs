@@ -12,9 +12,35 @@ const cohortWorkerNames = Object.freeze({
 const originBindings = ["CLASSIC_DIRECTORY_PUBLIC_ORIGIN", "GAME_DIRECTORY_PUBLIC_ORIGIN",
   "PUBLISH_HOSTNAME", "RENDEZVOUS_HOSTNAME"];
 const resourceTypes = new Set(["d1", "r2", "durable-object", "analytics", "rate-limit"]);
-const fail = (message) => {
-  throw brandDeliveryFailure(new Error(`delivery resource isolation: ${message}`), "delivery-resource-policy-rejected");
+// Closed, secret-free detail for a branded failure: the fixed check message
+// plus enumerated coordinates. Never a value, identifier, token or provider text.
+const diagnostics = new WeakMap();
+const diagnosticEnvironments = new Set(["production", "development", "review"]);
+const diagnosticRoles = new Set(roles);
+const diagnosticFields = new Set(["name", "role", "resources", "services", "origins", "variables", "routes", "secrets"]);
+const diagnosticEndpoints = new Set(["settings", "routes", "domains"]);
+const fail = (message, detail = {}) => {
+  const error = brandDeliveryFailure(new Error(`delivery resource isolation: ${message}`), "delivery-resource-policy-rejected");
+  const diagnostic = { check: message };
+  if (diagnosticEnvironments.has(detail.environment)) diagnostic.environment = detail.environment;
+  if (diagnosticRoles.has(detail.role)) diagnostic.role = detail.role;
+  if (diagnosticFields.has(detail.field)) diagnostic.field = detail.field;
+  if (diagnosticEndpoints.has(detail.endpoint)) diagnostic.endpoint = detail.endpoint;
+  if (Number.isInteger(detail.httpStatus) && detail.httpStatus >= 100 && detail.httpStatus <= 599)
+    diagnostic.httpStatus = detail.httpStatus;
+  diagnostics.set(error, Object.freeze(diagnostic));
+  throw error;
 };
+
+// Inspect a bounded chain of own data properties without invoking getters.
+export function resourcePolicyFailureDiagnostic(error) {
+  for (let depth = 0; depth < 4 && error && typeof error === "object"; depth++) {
+    const diagnostic = diagnostics.get(error);
+    if (diagnostic) return { ...diagnostic };
+    error = Object.getOwnPropertyDescriptor(error, "cause")?.value;
+  }
+  return null;
+}
 const sorted = (values) => [...values].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 export function canonicalResourcePolicy(value) {
   if (Array.isArray(value)) return value.map(canonicalResourcePolicy);
@@ -194,7 +220,10 @@ export function validateResourceConfigurations(policy, target, configs) {
 }
 // Target plaintext is authorized by the complete delivery configuration and checked
 // against exact staged/active readback by the engine. The resource policy still
-// pins its origins, resources and secret names, plus every non-target plaintext value.
+// pins its origins, resources and secret names. Every cohort's general plaintext
+// is owned by that cohort's own delivery configuration and verified exactly by
+// its own engine; pinning it from another environment would couple deliveries,
+// so a release that adds or renames a variable could block the other one.
 function withoutVariables(worker) {
   const { variables: _variables, ...rest } = worker;
   return rest;
@@ -210,11 +239,21 @@ export async function assertResourcePolicyLive(policy, { target, accountId, read
   // resource and a previously disjoint non-target cannot silently adopt this one.
   for (const cohort of policy.cohorts) {
     for (const worker of cohort.workers) {
-      const observed = await readWorker(cohort.accountId, worker.name);
-      const actual = projectWorkerResources({ name: worker.name, role: worker.role, ...observed });
+      const at = { environment: cohort.environment, role: worker.role };
+      const observed = await readWorker(cohort.accountId, worker.name, at);
+      let actual;
+      try { actual = projectWorkerResources({ name: worker.name, role: worker.role, ...observed }); }
+      catch (error) {
+        const check = resourcePolicyFailureDiagnostic(error)?.check;
+        if (check) fail(check, at);
+        throw error;
+      }
       const expected = normalizeWorker(worker);
-      const compared = cohort.environment === target ? [withoutVariables(actual), withoutVariables(expected)] : [actual, expected];
-      if (!same(...compared)) fail("fresh provider resource inventory drift");
+      // Origins (public hostnames) stay pinned for every cohort through `origins`.
+      const compared = [withoutVariables(actual), withoutVariables(expected)];
+      if (!same(...compared))
+        fail("fresh provider resource inventory drift", { ...at,
+          field: [...diagnosticFields].find((key) => !same(compared[0][key], compared[1][key])) });
     }
   }
 }
@@ -227,23 +266,24 @@ export function createResourcePolicyFence(policy, { target, accountId, readWorke
 export function resourcePolicyReader(environment, fetcher = fetch) {
   const token = environment.ATRINIK_DELIVERY_RESOURCE_READ_TOKEN;
   if (!token) fail("read-only resource inventory token missing");
-  const get = async (accountId, path, { filteredDomains = false, newestOnly = false } = {}) => {
+  const get = async (accountId, path, { filteredDomains = false, newestOnly = false, at = {}, endpoint } = {}) => {
+    const where = { ...at, endpoint };
     const response = await fetcher(`https://api.cloudflare.com/client/v4/accounts/${accountId}${path}`, {
       method: "GET", redirect: "error", signal: AbortSignal.timeout(15_000),
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (!response.ok || !response.body) fail("resource readback rejected");
+    if (!response.ok || !response.body) fail("resource readback rejected", { ...where, httpStatus: response.status });
     const reader = response.body.getReader();
     const chunks = []; let length = 0;
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > 2_000_000) { await reader.cancel(); fail("resource response exceeds bound"); }
+      if (length > 2_000_000) { await reader.cancel(); fail("resource response exceeds bound", where); }
       chunks.push(Buffer.from(value));
     }
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (body.success !== true || body.result === undefined) fail("resource response incomplete");
+    if (body.success !== true || body.result === undefined) fail("resource response incomplete", where);
     if (filteredDomains) {
       // Public domain-list metadata distinguishes the filtered-service count
       // from global account total_count/total_pages. The latter are not pages
@@ -251,22 +291,22 @@ export function resourcePolicyReader(environment, fetcher = fetch) {
       if (!Array.isArray(body.result) || body.result.length > 100 ||
           !Number.isSafeInteger(body.result_info?.count) ||
           body.result_info.count !== body.result.length)
-        fail("filtered domain inventory incomplete");
+        fail("filtered domain inventory incomplete", where);
     } else if (!newestOnly && (body.result_info?.total_pages > 1 || body.result_info?.total_count > 100 ||
         body.result_info?.cursor || body.result_info?.next_cursor || body.result_info?.has_more === true ||
         body.result_info?.next_page === true))
-      fail("resource response pagination exceeds bound");
+      fail("resource response pagination exceeds bound", where);
     if (!newestOnly && !filteredDomains && Array.isArray(body.result) && body.result_info &&
         ["count", "total_count"].some(key => body.result_info[key] !== undefined && body.result_info[key] !== body.result.length))
-      fail("resource response inventory count incomplete");
+      fail("resource response inventory count incomplete", where);
     return body.result;
   };
-  const readWorker = async (accountId, name) => {
+  const readWorker = async (accountId, name, at = {}) => {
     const worker = encodeURIComponent(name);
     const [settings, routes, domains] = await Promise.all([
-      get(accountId, `/workers/scripts/${worker}/settings`),
-      get(accountId, `/workers/services/${worker}/environments/production/routes?show_zonename=true`),
-      get(accountId, `/workers/domains?service=${worker}&environment=production`, { filteredDomains: true }),
+      get(accountId, `/workers/scripts/${worker}/settings`, { at, endpoint: "settings" }),
+      get(accountId, `/workers/services/${worker}/environments/production/routes?show_zonename=true`, { at, endpoint: "routes" }),
+      get(accountId, `/workers/domains?service=${worker}&environment=production`, { filteredDomains: true, at, endpoint: "domains" }),
     ]);
     return { settings, routes, domains };
   };
