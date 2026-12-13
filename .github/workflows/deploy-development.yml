@@ -16,6 +16,11 @@ permissions:
   contents: read
   actions: read
 
+# Wrangler sends usage metrics to Cloudflare unless told not to; keep every
+# Wrangler run in this workflow from reporting.
+env:
+  WRANGLER_SEND_METRICS: 'false'
+
 jobs:
   validate:
     if: github.repository == 'atrinik/metaserver-worker' && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == 'atrinik/metaserver-worker' && github.event.workflow_run.head_sha == github.sha && github.run_attempt == 1
