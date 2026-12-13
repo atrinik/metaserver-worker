@@ -1131,9 +1131,10 @@ async function migrationLedger() {
 // for Wrangler-injected polyfills, from the trusted controller; both roots are
 // removed, longest first. Anything still naming a module outside the
 // configuration directory would keep the digest path-dependent, so it fails
-// closed instead. esbuild escapes non-ASCII and backslashes in wrapper keys and
-// switches their quotes when a path contains one, so such paths are refused up
-// front rather than canonicalized differently.
+// closed instead. esbuild requotes or escapes a wrapper key whose path holds a
+// double quote, rewrites a backslash, and escapes non-ASCII, so such paths, and
+// control characters as a margin, are refused up front rather than
+// canonicalized differently.
 export function sourceRelativeBundle(bundle, configPath, sourceRoot, toolRoot = sourceRoot) {
   const directory = dirname(configPath);
   const prefixes = [...new Set([sourceRoot, toolRoot].map((path) => relative(directory, path)))]
@@ -1141,8 +1142,8 @@ export function sourceRelativeBundle(bundle, configPath, sourceRoot, toolRoot = 
   if (prefixes.some((prefix) =>
     !prefix.startsWith("../") || prefix.split("/").every((segment) => segment === "..")))
     fail("bundle configuration must be outside the selected source and controller checkouts");
-  if (prefixes.some((prefix) => !/^[\x20-\x7e]+$/u.test(prefix) || /["'`\\]/u.test(prefix)))
-    fail("bundle paths contain characters esbuild escapes or requotes");
+  if (prefixes.some((prefix) => !/^[\x20-\x7e]+$/u.test(prefix) || /["\\]/u.test(prefix)))
+    fail("bundle paths contain characters esbuild may escape or requote");
   let canonical = bundle;
   for (const prefix of prefixes) canonical = canonical.replaceAll(`${prefix}/`, "");
   if (/^[\t ]*\/\/ \.\.\//mu.test(canonical) || /^[\t ]*"\.\.\/[^"\n]*"\(/mu.test(canonical))

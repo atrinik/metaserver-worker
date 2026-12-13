@@ -371,12 +371,12 @@ location. The engine therefore plans from the selected root's real path, and
 each bundle digest hashes the dry-run bundle with those module paths made
 relative to the selected source root or, for Wrangler-injected polyfills, the
 controller root, as configuration digests already do for `main`. A checkout path
-containing a quote, backtick, backslash or non-ASCII character, which esbuild
-escapes or requotes, or a bundle that still names a module outside both roots
-fails closed rather than produce a path-dependent digest. The same controller,
-selected source and protected inputs therefore plan the same deployable digest
-from any supported checkout path, temporary directory or symlinked route to
-either.
+whose relative module prefix contains a double quote, backslash, control or
+non-ASCII character, which esbuild may requote, rewrite or escape, or a bundle
+that still names a module outside both roots fails closed rather than produce a
+path-dependent digest. The same controller, selected source and protected inputs
+therefore plan the same deployable digest from any supported checkout path,
+temporary directory or symlinked route to either.
 
 This rule changed every bundle digest, and therefore every deployable digest,
 once. A version annotated by an earlier controller never matches a new plan, so

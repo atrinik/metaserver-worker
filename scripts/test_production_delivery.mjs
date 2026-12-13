@@ -1823,11 +1823,20 @@ test("bundle digests name modules relative to the selected source root", () => {
     "/tmp/q/c.json", "/tmp/a/c", "/a/c"),
   "// node_modules/unenv/x.mjs\n// src/index.ts");
 
-  // esbuild escapes or requotes these characters in wrapper keys.
-  for (const unusual of ['/home/ow"ner/src', "/home/ow'ner/src", "/home/ow`ner/src",
-    "/home/ow\\ner/src", "/home/r\u00e9al/src", "/home/tab\tbed/src"])
+  // esbuild requotes, rewrites or escapes these in wrapper keys; control
+  // characters are refused as a margin.
+  for (const unusual of ['/home/ow"ner/src', "/home/ow\\ner/src", "/home/r\u00e9al/src",
+    "/home/tab\tbed/src"])
     assert.throws(() => sourceRelativeBundle("// src/index.ts", ciConfig, unusual),
-      /bundle paths contain characters esbuild escapes or requotes/u);
+      /bundle paths contain characters esbuild may escape or requote/u);
+  // esbuild writes these unchanged, so such checkouts stay supported.
+  for (const ordinary of ["/home/owner/Zoey's Projects/src", "/home/owner/a`b $c (d)/src"]) {
+    const prefix = relative(dirname(ciConfig), ordinary);
+    assert.equal(sourceRelativeBundle(
+      `// ${prefix}/src/index.ts\n  "${prefix}/node_modules/punycode/punycode.js"(exports, module) {`,
+      ciConfig, ordinary),
+    '// src/index.ts\n  "node_modules/punycode/punycode.js"(exports, module) {');
+  }
 
   // A module name left climbing out of the configuration directory would keep
   // the digest path-dependent, so it fails closed.
@@ -1858,13 +1867,17 @@ test("protected configurations are never written inside a checkout", async () =>
   variables.forEach((name, index) => { process.env[name] = JSON.stringify(configs[index]); });
   process.env.TMPDIR = insideCheckout;
   try {
+    // Only the engine's own directories matter: an `npm --version` toolchain
+    // probe may leave npm's compile cache in TMPDIR.
+    const engineDirectories = async () =>
+      (await readdir(insideCheckout)).filter((name) => name.startsWith("atrinik-"));
     await assert.rejects(materializeProtectedInputs(contract.protectedInputs),
       /private configuration directory must be outside the checkout/u);
-    assert.deepEqual(await readdir(insideCheckout), []);
+    assert.deepEqual(await engineDirectories(), []);
     // The dry run's checked-in fixtures are guarded the same way.
     await assert.rejects(runDelivery({ target: "production", mode: "dry-run" }),
       /private configuration directory must be outside the checkout/u);
-    assert.deepEqual(await readdir(insideCheckout), []);
+    assert.deepEqual(await engineDirectories(), []);
     await assert.rejects(assertPrivateDirectory(root),
       /private configuration directory must be outside the checkout/u);
     await assertPrivateDirectory(dirname(root));
