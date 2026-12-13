@@ -362,18 +362,27 @@ resolved deployable digest binds both selected-source and controller lockfile
 digests.
 
 Protected configurations are written to a private temporary directory, never
-into the checkout, and Wrangler bundles from that directory. esbuild therefore
-names each module by its path from there, in `// <path>` comments and in
-CommonJS/ESM wrapper keys, and that path contains the checkout's absolute
-location. Each bundle digest hashes the dry-run bundle with those module paths
-made relative to the selected source root, as configuration digests already do
-for `main`. The same source and protected inputs plan the same deployable
-digest from any checkout path or temporary directory. A configuration directory
-inside the selected source fails closed. This rule changed every bundle digest,
-and therefore every deployable digest, once: a version annotated before the
-change never matches a new plan, so a run on an already-active source deploys it
-again instead of taking the no-op path. Merging the change cuts a new release
-anyway, so the next PROD and DEV runs deploy a new source regardless.
+into either checkout: a temporary directory that resolves inside one fails
+closed before anything is written. Wrangler bundles from that directory, so
+esbuild names each module by its real path from there, in `// <path>` comments
+and in CommonJS/ESM wrapper keys, and that path contains the checkout's absolute
+location. The engine therefore plans from the selected root's real path, and
+each bundle digest hashes the dry-run bundle with those module paths made
+relative to the selected source root or, for Wrangler-injected polyfills, the
+controller root, as configuration digests already do for `main`. A bundle that
+still names a module outside both roots, for example through a path esbuild
+escaped, fails closed rather than produce a path-dependent digest. The same
+controller, selected source and protected inputs therefore plan the same
+deployable digest from any checkout path, temporary directory or symlinked route
+to either.
+
+This rule changed every bundle digest, and therefore every deployable digest,
+once. A version annotated by an earlier controller never matches a new plan, so
+the first run after the change deploys its candidate even when that release is
+already active, instead of taking the no-op path. For example, a promotion run
+started by `Deploy development` before the merge's own release is published can
+redeploy the already-active latest release through the usual disabled-circuit
+staging.
 
 Selected-source eligibility also requires the canonical checked-in
 `deployment/directory-reconciliation-interface.json` contract for the

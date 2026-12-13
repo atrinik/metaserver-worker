@@ -1,7 +1,7 @@
 import { createProductionReadPacer, productionReadFailure } from "./production-read-pacing.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
@@ -1020,6 +1020,12 @@ export async function materializeProtectedInputs(input) {
   const directory = await mkdtemp(
     resolve(tmpdir(), "atrinik-production-inputs-"),
   );
+  try {
+    await assertPrivateDirectory(directory);
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
   await chmod(directory, 0o700);
   const specifications = [
     [input.coreConfigVariable, "core.jsonc"],
@@ -1117,16 +1123,43 @@ async function migrationLedger() {
 // the selected source root, as configurationDigest already does for `main`,
 // so one source plans one digest from any checkout path while the private
 // configuration stays outside the checkout.
-export function sourceRelativeBundle(bundle, configPath, sourceRoot) {
-  const prefix = relative(dirname(configPath), sourceRoot);
-  if (!prefix.startsWith("../") || prefix.split("/").every((segment) => segment === ".."))
-    fail("bundle configuration must be outside the selected source");
-  return bundle.replaceAll(`${prefix}/`, "");
+//
+// All paths must already be resolved with realpath(), because esbuild names
+// modules by their resolved paths. Modules may come from the selected source or,
+// for Wrangler-injected polyfills, from the trusted controller; both roots are
+// removed, longest first. Anything still naming a module outside the
+// configuration directory would keep the digest path-dependent, so it fails
+// closed instead (for example a path esbuild escaped in a wrapper key).
+export function sourceRelativeBundle(bundle, configPath, sourceRoot, toolRoot = sourceRoot) {
+  const directory = dirname(configPath);
+  const prefixes = [...new Set([sourceRoot, toolRoot].map((path) => relative(directory, path)))]
+    .sort((left, right) => right.length - left.length);
+  if (prefixes.some((prefix) =>
+    !prefix.startsWith("../") || prefix.split("/").every((segment) => segment === "..")))
+    fail("bundle configuration must be outside the selected source and controller checkouts");
+  let canonical = bundle;
+  for (const prefix of prefixes) canonical = canonical.replaceAll(`${prefix}/`, "");
+  if (/^[\t ]*\/\/ \.\.\//mu.test(canonical) || /^[\t ]*"\.\.\/[^"\n]*"\(/mu.test(canonical))
+    fail("bundle names a module outside the selected source and controller checkouts");
+  return canonical;
+}
+
+// Protected configurations are private: refuse a temporary directory that
+// resolves inside either checkout before anything is written into it.
+export async function assertPrivateDirectory(directory) {
+  const [resolved, ...checkouts] = await Promise.all(
+    [directory, root, controllerRoot].map((path) => realpath(path)));
+  for (const checkout of checkouts) {
+    const path = relative(checkout, resolved);
+    if (path !== ".." && !path.startsWith("../"))
+      fail("private configuration directory must be outside the checkout");
+  }
 }
 
 async function bundleWorkers(configPaths) {
   const outputRoot = await mkdtemp(resolve(tmpdir(), "atrinik-production-bundles-"));
   try {
+    const [sourceRoot, toolRoot] = await Promise.all([realpath(root), realpath(controllerRoot)]);
     const bundles = [];
     for (const [index, configPath] of configPaths.entries()) {
       const output = resolve(outputRoot, String(index));
@@ -1148,7 +1181,8 @@ async function bundleWorkers(configPaths) {
         bundle = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
       } catch { fail("Wrangler dry run produced a non-UTF-8 bundle"); }
       bundles.push(createHash("sha256")
-        .update(sourceRelativeBundle(bundle, configPath, root)).digest("hex"));
+        .update(sourceRelativeBundle(bundle, await realpath(configPath), sourceRoot, toolRoot))
+        .digest("hex"));
     }
     return bundles;
   } finally {
@@ -1823,8 +1857,12 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
   root = sourceRoot ? resolve(sourceRoot) : controllerRoot;
   contractPath = resolve(controllerRoot, `deployment/workers-builds-${target}.json`);
   process.env.ATRINIK_DELIVERY_ENVIRONMENT = target;
-  if (target === "production" && sourceRoot) process.env.ATRINIK_DELIVERY_SOURCE_ROOT = root;
   try {
+  // esbuild names modules, and derives some identifiers, from real paths, so
+  // plan from the selected root's real path: a symlinked checkout then bundles
+  // byte-for-byte like the same checkout reached directly.
+  if (sourceRoot) root = await realpath(root);
+  if (target === "production" && sourceRoot) process.env.ATRINIK_DELIVERY_SOURCE_ROOT = root;
   const flags = new Set(mode === "deploy" ? [] : [`--${mode}`]);
   const contract = await readJson(contractPath);
   await validateDeliveryContract(contract);
@@ -1845,6 +1883,7 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
     const fixtureDirectory = await mkdtemp(resolve(tmpdir(), "atrinik-delivery-fixtures-"));
     let plan;
     try {
+      await assertPrivateDirectory(fixtureDirectory);
       const fixturePaths = [];
       for (const [index, config] of checkedIn.configs.entries()) {
         const path = resolve(fixtureDirectory, `${index}.json`);

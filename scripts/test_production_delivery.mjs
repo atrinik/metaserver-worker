@@ -3,12 +3,13 @@ import { virtualClock } from "./production-test-clock.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, relative, resolve } from "node:path";
 import test from "node:test";
 import {
   activeVersionId,
+  assertPrivateDirectory,
   fenceDeliveryMutation,
   assertCoherentTopology,
   childEnvironment,
@@ -1780,7 +1781,6 @@ test("bundle digests name modules relative to the selected source root", () => {
       '    module.exports = "../relative/import";',
       "  }",
       "});",
-      `// ${prefix}-previous/src/sibling.ts`,
     ].join("\n");
   };
   const ciConfig = "/tmp/atrinik-production-inputs-a1b2c3/core.jsonc";
@@ -1789,7 +1789,7 @@ test("bundle digests name modules relative to the selected source root", () => {
   const localRoot = "/home/owner/src/metaserver-worker";
   const ci = sourceRelativeBundle(bundle(ciConfig, ciRoot), ciConfig, ciRoot);
   const local = sourceRelativeBundle(bundle(localConfig, localRoot), localConfig, localRoot);
-  assert.equal(ci.split("\n").slice(0, 6).join("\n"), [
+  assert.equal(ci, [
     "// src/index.ts",
     "var require_punycode = __commonJS({",
     '  "node_modules/punycode/punycode.js"(exports, module) {',
@@ -1797,13 +1797,66 @@ test("bundle digests name modules relative to the selected source root", () => {
     "  }",
     "});",
   ].join("\n"));
-  assert.equal(local.split("\n").slice(0, 6).join("\n"), ci.split("\n").slice(0, 6).join("\n"));
-  // A sibling directory that merely shares the root's name is not the source.
-  assert.equal(ci.split("\n")[6],
-    "// ../../home/runner/work/metaserver-worker/metaserver-worker/selected-previous/src/sibling.ts");
+  assert.equal(local, ci);
+  // A sibling directory that merely shares the root's name is not the source:
+  // it is left in place and therefore fails closed as an outside module.
+  assert.throws(() => sourceRelativeBundle(
+    `// ${relative(dirname(ciConfig), ciRoot)}-previous/src/sibling.ts`, ciConfig, ciRoot),
+  /bundle names a module outside the selected source and controller checkouts/u);
   for (const inside of [resolve(localRoot, "c.json"), resolve(localRoot, ".wrangler/deploy/c.json")])
     assert.throws(() => sourceRelativeBundle("// src/index.ts", inside, localRoot),
-      /bundle configuration must be outside the selected source/u);
+      /bundle configuration must be outside the selected source and controller checkouts/u);
+
+  // Wrangler-injected polyfills come from the trusted controller's dependencies.
+  const controllerRoot = "/home/runner/work/metaserver-worker/metaserver-worker/controller";
+  const controllerPrefix = relative(dirname(ciConfig), controllerRoot);
+  assert.equal(sourceRelativeBundle(
+    `// ${controllerPrefix}/node_modules/unenv/dist/runtime/node/buffer.mjs\n` +
+    `// ${relative(dirname(ciConfig), ciRoot)}/src/index.ts`,
+    ciConfig, ciRoot, controllerRoot),
+  "// node_modules/unenv/dist/runtime/node/buffer.mjs\n// src/index.ts");
+
+  // A module name left climbing out of the configuration directory would keep
+  // the digest path-dependent, so it fails closed.
+  for (const residual of [
+    "// ../../opt/global-cache/node_modules/shim.js",
+    '  "../../tmp/r\\xE9 al/selected/node_modules/punycode/punycode.js"(exports, module) {',
+    '  "../../opt/global-cache/init.js"() {',
+  ]) {
+    assert.throws(() => sourceRelativeBundle(residual, ciConfig, ciRoot, controllerRoot),
+      /bundle names a module outside the selected source and controller checkouts/u);
+  }
+});
+
+
+test("protected configurations are never written inside a checkout", async () => {
+  const variables = [
+    contract.protectedInputs.coreConfigVariable,
+    contract.protectedInputs.publisherConfigVariable,
+    contract.protectedInputs.rendezvousConfigVariable,
+  ];
+  const previous = [...variables, "TMPDIR"].map((name) => process.env[name]);
+  // node_modules is ignored, so this stays out of version control even if a
+  // regression wrote into it.
+  const insideCheckout = resolve(root, "node_modules/.atrinik-private-directory-test");
+  await rm(insideCheckout, { recursive: true, force: true });
+  await mkdir(insideCheckout, { recursive: true });
+  variables.forEach((name, index) => { process.env[name] = JSON.stringify(configs[index]); });
+  process.env.TMPDIR = insideCheckout;
+  try {
+    await assert.rejects(materializeProtectedInputs(contract.protectedInputs),
+      /private configuration directory must be outside the checkout/u);
+    assert.deepEqual(await readdir(insideCheckout), []);
+    await assert.rejects(assertPrivateDirectory(root),
+      /private configuration directory must be outside the checkout/u);
+    await assertPrivateDirectory(tmpdir() === insideCheckout ? "/tmp" : tmpdir());
+  } finally {
+    [...variables, "TMPDIR"].forEach((name, index) => {
+      if (previous[index] === undefined) delete process.env[name];
+      else process.env[name] = previous[index];
+    });
+    await rm(insideCheckout, { recursive: true, force: true });
+  }
 });
 
 
@@ -1813,15 +1866,24 @@ test("the same source plans one deployable digest from any checkout path", { tim
     // Each checkout gets its own copy of the runtime dependency closure, as CI's
     // selected checkout has its own `npm ci`, so module paths resolve inside it.
     const lock = JSON.parse(await readFile(resolve(root, "package-lock.json"), "utf8"));
-    const runtimePackages = Object.entries(lock.packages)
-      .filter(([path, entry]) => path.startsWith("node_modules/") && !entry.dev && !entry.devOptional)
-      .map(([path]) => path);
+    const runtimePackages = [];
+    for (const [path, entry] of Object.entries(lock.packages)) {
+      if (!path.startsWith("node_modules/") || entry.dev || entry.devOptional) continue;
+      // An optional platform package may be absent on this host.
+      if (entry.optional && !await stat(resolve(root, path)).catch(() => null)) continue;
+      runtimePackages.push(path);
+    }
     assert.ok(runtimePackages.length > 0);
     const excluded = new Set([".git", ".wrangler", "dist", "node_modules"]);
+    // The third layout reaches both the checkout and TMPDIR through a symlinked
+    // directory, as macOS does for /var; esbuild names modules by real paths.
+    await mkdir(resolve(workspace, "real"), { recursive: true });
+    await symlink(resolve(workspace, "real"), resolve(workspace, "link"));
     const layouts = [
       { checkout: resolve(workspace, "selected"), temporary: resolve(workspace, "tmp") },
       { checkout: resolve(workspace, "home/owner/src/metaserver-worker"),
         temporary: resolve(workspace, "var/tmp/owner") },
+      { checkout: resolve(workspace, "link/selected"), temporary: resolve(workspace, "link/tmp") },
     ];
     const plans = [];
     for (const { checkout, temporary } of layouts) {
@@ -1855,8 +1917,10 @@ test("the same source plans one deployable digest from any checkout path", { tim
     assert.notEqual(relative(layouts[0].temporary, layouts[0].checkout),
       relative(layouts[1].temporary, layouts[1].checkout));
     assert.equal(plans[0].bundles.length, 3);
-    assert.deepEqual(plans[1].bundles, plans[0].bundles);
-    assert.equal(plans[1].deployableDigest, plans[0].deployableDigest);
+    for (const plan of plans.slice(1)) {
+      assert.deepEqual(plan.bundles, plans[0].bundles);
+      assert.equal(plan.deployableDigest, plans[0].deployableDigest);
+    }
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
