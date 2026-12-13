@@ -176,15 +176,23 @@ allowlist above; never add a staging prefix to the production hostname rule. The
 credential input;
 resource creation, ruleset changes, and teardown remain separately authorized.
 
-Each verifier request that times out, is reset, loses its chunked body or
-receives an edge `5xx` is attempted at most three times, after 0.5 and 1 second
-backoffs. A retry starts only while it fits before the `--convergence-seconds`
-deadline, and its socket timeout is clipped to that deadline, so retries never
-lengthen the run. Each retry prints one warning to standard error. Any other
-response, including `4xx`, a header or body mismatch, an oversized body, or a
-TLS, DNS or protocol error, fails on its first occurrence. After a production
-promotion, a failed canary still leaves the core circuits disabled; the retry
-only keeps one dropped request from failing the canary.
+Each verifier request that times out, is reset or refused, is closed during
+the TLS handshake, arrives shorter than its `Content-Length` or chunked framing,
+or receives an edge `5xx` is attempted at most three times, after 0.5 and 1
+second backoffs. A retry starts only if at least 0.25 seconds remain before the
+`--convergence-seconds` deadline after its backoff, and its socket timeout is
+clipped to that deadline, so the worst-case run time is unchanged. Socket
+timeouts apply to each connect and read, not to a whole response. Each retry
+prints one warning naming the request to standard error, which accounts for any
+repeated negative probe when correlating the fixed block cohort with Security
+Events. Any other response, including `4xx`, a header or body mismatch, an
+oversized body, or a TLS verification, DNS or protocol error, fails on its first
+occurrence. With the defaults (10 second timeout, 15 second deadline), one full
+stall leaves about 4.4 seconds for the retry and the remaining positive
+requests: enough at the origin's usual sub-0.3-second latency, but a second
+stall or a broader slowdown still fails closed. After a production promotion, a
+failed canary still leaves the core circuits disabled; the retry only keeps one
+dropped request from failing the canary.
 
 ## Retired-target gate
 

@@ -178,8 +178,9 @@ class FakeTransportResponse:
         self.closed = True
 
 
-# A failure injected by FakeOpener: raised by open(), raised by read(), or a
-# replacement status served instead of the origin's response.
+# A failure injected by FakeOpener: raised by open(), raised by read(), a
+# replacement status served instead of the origin's response, or ("short",
+# None) for a body cut short of its declared Content-Length.
 Failure = tuple[str, object]
 
 
@@ -203,7 +204,8 @@ class FakeOpener:
         self.failures = failures
         self.latency = latency
         self.attempts: dict[tuple[str, str], int] = {}
-        self.timeouts: list[tuple[str, str, float]] = []
+        # (method, url, socket timeout, fake time the attempt opened)
+        self.timeouts: list[tuple[str, str, float, float]] = []
         self.responses: list[FakeTransportResponse] = []
 
     def open(self, request, timeout: float):  # noqa: ANN001
@@ -212,7 +214,7 @@ class FakeOpener:
         path = urllib.parse.urlsplit(url).path
         key = (method, url)
         self.attempts[key] = self.attempts.get(key, 0) + 1
-        self.timeouts.append((method, url, timeout))
+        self.timeouts.append((method, url, timeout, self.clock.value))
         failure = self.failures(method, path, self.attempts[key])
         if failure is not None and failure[0] == "open":
             error = failure[1]
@@ -232,6 +234,10 @@ class FakeOpener:
             status = failure[1]
             assert isinstance(status, int)
             upstream = canary.HttpResponse(status, {}, b"edge error")
+        if failure is not None and failure[0] == "short":
+            upstream = canary.HttpResponse(
+                upstream.status, upstream.headers, upstream.body[: len(upstream.body) // 2]
+            )
         read_failure = None
         if failure is not None and failure[0] == "read":
             read_failure = failure[1]
@@ -240,11 +246,21 @@ class FakeOpener:
                 self.clock.value += timeout
         response = FakeTransportResponse(upstream, read_failure)
         self.responses.append(response)
-        if upstream.status >= 400:
+        # urllib's default processor raises HTTPError for every non-2xx.
+        if not 200 <= upstream.status < 300:
             raise urllib.error.HTTPError(
                 url, upstream.status, "error", response.headers, response
             )
         return response
+
+
+class OversleepingClock(Clock):
+    def __init__(self, oversleep: float) -> None:
+        super().__init__()
+        self.oversleep = oversleep
+
+    def sleep(self, seconds: float) -> None:
+        super().sleep(seconds + self.oversleep)
 
 
 class TransportHarness:
@@ -256,10 +272,12 @@ class TransportHarness:
         timeout: float = 10.0,
         convergence_seconds: int = 15,
         origin: FakeOrigin | None = None,
+        latency: float = 0.05,
+        clock: Clock | None = None,
     ) -> None:
-        self.clock = Clock()
+        self.clock = clock or Clock()
         self.origin = origin or FakeOrigin("game-v2")
-        self.opener = FakeOpener(self.origin, self.clock, failures)
+        self.opener = FakeOpener(self.origin, self.clock, failures, latency)
         self.stderr = io.StringIO()
         self.convergence_seconds = convergence_seconds
         self.deadline = self.clock.now() + convergence_seconds
@@ -279,10 +297,14 @@ class TransportHarness:
         )
 
     def socket_timeouts(self, method: str, path: str) -> list[float]:
+        return [timeout for timeout, _ in self.socket_attempts(method, path)]
+
+    def socket_attempts(self, method: str, path: str) -> list[tuple[float, float]]:
+        """Return (socket timeout, fake open time) for each attempt."""
         url = "https://canary.example.org" + path
         return [
-            timeout
-            for observed_method, observed_url, timeout in self.opener.timeouts
+            (timeout, opened_at)
+            for observed_method, observed_url, timeout, opened_at in self.opener.timeouts
             if (observed_method, observed_url) == (method, url)
         ]
 
@@ -320,6 +342,11 @@ class StaticOriginCanaryTests(unittest.TestCase):
             ("remote disconnect", ("open", http.client.RemoteDisconnected("closed"))),
             ("body read timeout", ("read", TimeoutError("The read operation timed out"))),
             ("truncated chunk", ("read", http.client.IncompleteRead(b"partial"))),
+            ("truncated fixed-length body", ("short", None)),
+            (
+                "TLS handshake EOF",
+                ("open", urllib.error.URLError(ssl.SSLEOFError(8, "EOF in violation of protocol"))),
+            ),
             ("edge 503", ("status", 503)),
             ("edge 522", ("status", 522)),
         ):
@@ -335,9 +362,17 @@ class StaticOriginCanaryTests(unittest.TestCase):
                 self.assertEqual(result.attempts, 1)
                 # Failed GET, its retry, then the conditional GET.
                 self.assertEqual(harness.attempts("GET", "/index.html"), 3)
-                first, retry, _ = harness.socket_timeouts("GET", "/index.html")
+                (first, _), (retry, retry_opened), _ = harness.socket_attempts(
+                    "GET", "/index.html"
+                )
                 self.assertEqual(first, 10.0)
-                self.assertLessEqual(retry, harness.deadline - NOW)
+                # The retry's socket timeout is clipped to the deadline: after a
+                # 10 s stall only about 4.4 s remain, otherwise the full 10 s.
+                self.assertAlmostEqual(retry, min(10.0, harness.deadline - retry_opened))
+                if "timeout" in name:
+                    self.assertLess(retry, 5.0)
+                else:
+                    self.assertEqual(retry, 10.0)
                 self.assertLess(harness.clock.value, harness.deadline)
                 warning = harness.stderr.getvalue()
                 self.assertIn(
@@ -426,6 +461,66 @@ class StaticOriginCanaryTests(unittest.TestCase):
             harness.request("GET", "/", canary.MAX_ERROR_BYTES)
         self.assertEqual(harness.attempts("GET", "/"), 1)
         self.assertEqual(harness.stderr.getvalue(), "")
+
+    def test_overslept_backoff_never_opens_a_zero_or_negative_timeout(self) -> None:
+        # The fit check passes before the 0.5 s backoff (5 s or more remain),
+        # but the backoff oversleeps to 0.1-0.15 s before the deadline.
+        for name, failure, message in (
+            (
+                "timeout",
+                ("open", TimeoutError("The read operation timed out")),
+                r"GET https://canary.example.org/index.html failed after 1 "
+                r"attempt\(s\): The read operation timed out",
+            ),
+            ("edge 503", ("status", 503), r"GET /index.html returned 503"),
+        ):
+            with self.subTest(name=name):
+                def once(method, path, attempt, failure=failure):  # noqa: ANN001
+                    if (method, path, attempt) == ("GET", "/index.html", 1):
+                        return failure
+                    return None
+
+                harness = TransportHarness(
+                    once,
+                    timeout=10 if name == "timeout" else 1,
+                    clock=OversleepingClock(4.4 if name == "timeout" else 14.3),
+                )
+                with self.assertRaisesRegex(canary.CanaryError, message):
+                    harness.verify()
+                self.assertEqual(harness.attempts("GET", "/index.html"), 1)
+                self.assertEqual(harness.stderr.getvalue(), "")
+
+    def test_one_stall_is_recovered_at_observed_origin_latency(self) -> None:
+        # Production uses a 10 s timeout and a 15 s convergence deadline. After
+        # one full stall, the retry and the remaining positive requests share
+        # about 4.4 s. The origin answered in 0.09-0.29 s around the 2026-11-18
+        # failure, so 0.3 s per request still fits; a broad slowdown to 0.6 s
+        # after a stall does not, and still fails closed.
+        def stall_first(method, path, attempt):  # noqa: ANN001
+            if (method, path, attempt) == ("GET", "/index.html", 1):
+                return ("open", TimeoutError("The read operation timed out"))
+            return None
+
+        harness = TransportHarness(stall_first, latency=0.3)
+        self.assertEqual(harness.verify().generation, 42)
+        harness = TransportHarness(stall_first, latency=0.6)
+        with self.assertRaisesRegex(canary.CanaryError, "did not converge"):
+            harness.verify()
+
+    def test_persistently_short_body_fails_closed_as_transport(self) -> None:
+        def short(method, path, attempt):  # noqa: ANN001
+            if (method, path) == ("GET", "/index.json"):
+                return ("short", None)
+            return None
+
+        harness = TransportHarness(short)
+        with self.assertRaisesRegex(
+            canary.CanaryError,
+            r"GET https://canary.example.org/index.json failed after 3 attempt\(s\): "
+            r"IncompleteRead",
+        ):
+            harness.verify()
+        self.assertTrue(all(response.closed for response in harness.opener.responses))
 
     def test_contract_and_permanent_transport_failures_are_not_retried(self) -> None:
         for name, failure, message in (

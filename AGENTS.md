@@ -167,7 +167,8 @@
 - Use `scripts/static_origin_canary.py` for public static-origin evidence. It is
   deliberately credential-free and read-only, defaults to non-production DNS,
   bounds every response, transient transport retry and convergence retry,
-  retries only timeouts, resets and edge 5xx within the convergence deadline,
+  retries only timeouts, resets, truncated transfers and edge 5xx within the
+  convergence deadline,
   and must never grow Cloudflare
   API mutation or token handling. Resource/rule changes remain separately
   authorized operator actions.
