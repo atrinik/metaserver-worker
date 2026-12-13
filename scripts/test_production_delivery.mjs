@@ -3,9 +3,9 @@ import { virtualClock } from "./production-test-clock.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import test from "node:test";
 import {
   activeVersionId,
@@ -39,6 +39,7 @@ import {
   selectProductionCanaries,
   selectApiHandoffRoles,
   sanitizedChildEnvironment,
+  sourceRelativeBundle,
   validateDeliveryContract,
   runDelivery,
   validateLiveControlPlane,
@@ -1764,6 +1765,101 @@ test("an RPC response arriving after timeout is cancelled without accepting its 
 test("ordinary local production invocation fails before selected source or provider access", async () => {
   await assert.rejects(runDelivery(), /explicit selected source checkout/u);
   await assert.rejects(runDelivery({ target: "review" }), /invalid delivery invocation/u);
+});
+
+
+test("bundle digests name modules relative to the selected source root", () => {
+  // esbuild names each module by its path from the private configuration's
+  // directory, in comments and in CommonJS wrapper keys alike.
+  const bundle = (configPath, sourceRoot) => {
+    const prefix = relative(dirname(configPath), sourceRoot);
+    return [
+      `// ${prefix}/src/index.ts`,
+      "var require_punycode = __commonJS({",
+      `  "${prefix}/node_modules/punycode/punycode.js"(exports, module) {`,
+      '    module.exports = "../relative/import";',
+      "  }",
+      "});",
+      `// ${prefix}-previous/src/sibling.ts`,
+    ].join("\n");
+  };
+  const ciConfig = "/tmp/atrinik-production-inputs-a1b2c3/core.jsonc";
+  const ciRoot = "/home/runner/work/metaserver-worker/metaserver-worker/selected";
+  const localConfig = "/var/tmp/owner/atrinik-delivery-fixtures-d4e5f6/0.json";
+  const localRoot = "/home/owner/src/metaserver-worker";
+  const ci = sourceRelativeBundle(bundle(ciConfig, ciRoot), ciConfig, ciRoot);
+  const local = sourceRelativeBundle(bundle(localConfig, localRoot), localConfig, localRoot);
+  assert.equal(ci.split("\n").slice(0, 6).join("\n"), [
+    "// src/index.ts",
+    "var require_punycode = __commonJS({",
+    '  "node_modules/punycode/punycode.js"(exports, module) {',
+    '    module.exports = "../relative/import";',
+    "  }",
+    "});",
+  ].join("\n"));
+  assert.equal(local.split("\n").slice(0, 6).join("\n"), ci.split("\n").slice(0, 6).join("\n"));
+  // A sibling directory that merely shares the root's name is not the source.
+  assert.equal(ci.split("\n")[6],
+    "// ../../home/runner/work/metaserver-worker/metaserver-worker/selected-previous/src/sibling.ts");
+  for (const inside of [resolve(localRoot, "c.json"), resolve(localRoot, ".wrangler/deploy/c.json")])
+    assert.throws(() => sourceRelativeBundle("// src/index.ts", inside, localRoot),
+      /bundle configuration must be outside the selected source/u);
+});
+
+
+test("the same source plans one deployable digest from any checkout path", { timeout: 600_000 }, async () => {
+  const workspace = await mkdtemp(resolve(tmpdir(), "atrinik-checkout-path-test-"));
+  try {
+    // Each checkout gets its own copy of the runtime dependency closure, as CI's
+    // selected checkout has its own `npm ci`, so module paths resolve inside it.
+    const lock = JSON.parse(await readFile(resolve(root, "package-lock.json"), "utf8"));
+    const runtimePackages = Object.entries(lock.packages)
+      .filter(([path, entry]) => path.startsWith("node_modules/") && !entry.dev && !entry.devOptional)
+      .map(([path]) => path);
+    assert.ok(runtimePackages.length > 0);
+    const excluded = new Set([".git", ".wrangler", "dist", "node_modules"]);
+    const layouts = [
+      { checkout: resolve(workspace, "selected"), temporary: resolve(workspace, "tmp") },
+      { checkout: resolve(workspace, "home/owner/src/metaserver-worker"),
+        temporary: resolve(workspace, "var/tmp/owner") },
+    ];
+    const plans = [];
+    for (const { checkout, temporary } of layouts) {
+      await cp(root, checkout, {
+        recursive: true,
+        filter: (source) => !excluded.has(relative(root, source).split("/")[0]),
+      });
+      for (const path of runtimePackages)
+        await cp(resolve(root, path), resolve(checkout, path), { recursive: true });
+      await mkdir(temporary, { recursive: true });
+      const result = spawnSync(process.execPath,
+        [resolve(root, "scripts/production-delivery.mjs"), "--environment", "production", "--dry-run"],
+        {
+          cwd: root,
+          encoding: "utf8",
+          maxBuffer: 8 * 1024 * 1024,
+          timeout: 280_000,
+          env: {
+            PATH: process.env.PATH,
+            HOME: process.env.HOME ?? workspace,
+            TMPDIR: temporary,
+            ...(process.env.npm_config_user_agent
+              ? { npm_config_user_agent: process.env.npm_config_user_agent } : {}),
+            ATRINIK_DELIVERY_SOURCE_ROOT: checkout,
+          },
+        });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      plans.push(JSON.parse(result.stdout.trim().split("\n").at(-1)));
+    }
+    assert.notEqual(relative(layouts[0].temporary, layouts[0].checkout),
+      relative(layouts[1].temporary, layouts[1].checkout));
+    assert.equal(plans[0].bundles.length, 3);
+    assert.deepEqual(plans[1].bundles, plans[0].bundles);
+    assert.equal(plans[1].deployableDigest, plans[0].deployableDigest);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
 });
 
 

@@ -1110,6 +1110,20 @@ async function migrationLedger() {
   );
 }
 
+// Wrangler bundles from the directory holding the private configuration, so
+// esbuild names every module by its path from that directory, both in
+// `// <path>` comments and in CommonJS/ESM wrapper keys. Those names embed the
+// checkout's absolute location. Digest the bundle with them made relative to
+// the selected source root, as configurationDigest already does for `main`,
+// so one source plans one digest from any checkout path while the private
+// configuration stays outside the checkout.
+export function sourceRelativeBundle(bundle, configPath, sourceRoot) {
+  const prefix = relative(dirname(configPath), sourceRoot);
+  if (!prefix.startsWith("../") || prefix.split("/").every((segment) => segment === ".."))
+    fail("bundle configuration must be outside the selected source");
+  return bundle.replaceAll(`${prefix}/`, "");
+}
+
 async function bundleWorkers(configPaths) {
   const outputRoot = await mkdtemp(resolve(tmpdir(), "atrinik-production-bundles-"));
   try {
@@ -1127,7 +1141,14 @@ async function bundleWorkers(configPaths) {
       ]);
       const files = (await readdir(output)).filter((path) => path.endsWith(".js"));
       if (files.length !== 1) fail("Wrangler dry run produced an ambiguous bundle");
-      bundles.push(await sha256File(resolve(output, files[0])));
+      const bytes = await readFile(resolve(output, files[0]));
+      let bundle;
+      try {
+        // Strict decoding keeps the digest injective over the bytes Wrangler wrote.
+        bundle = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      } catch { fail("Wrangler dry run produced a non-UTF-8 bundle"); }
+      bundles.push(createHash("sha256")
+        .update(sourceRelativeBundle(bundle, configPath, root)).digest("hex"));
     }
     return bundles;
   } finally {

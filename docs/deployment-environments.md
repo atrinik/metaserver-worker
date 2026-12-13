@@ -361,6 +361,20 @@ unused development-tool pins do not override the controller toolchain. The
 resolved deployable digest binds both selected-source and controller lockfile
 digests.
 
+Protected configurations are written to a private temporary directory, never
+into the checkout, and Wrangler bundles from that directory. esbuild therefore
+names each module by its path from there, in `// <path>` comments and in
+CommonJS/ESM wrapper keys, and that path contains the checkout's absolute
+location. Each bundle digest hashes the dry-run bundle with those module paths
+made relative to the selected source root, as configuration digests already do
+for `main`. The same source and protected inputs plan the same deployable
+digest from any checkout path or temporary directory. A configuration directory
+inside the selected source fails closed. This rule changed every bundle digest,
+and therefore every deployable digest, once: a version annotated before the
+change never matches a new plan, so a run on an already-active source deploys it
+again instead of taking the no-op path. Merging the change cuts a new release
+anyway, so the next PROD and DEV runs deploy a new source regardless.
+
 Selected-source eligibility also requires the canonical checked-in
 `deployment/directory-reconciliation-interface.json` contract for the
 zero-argument RPC and bounded `directory-reconciliation-v1` receipt. Before
