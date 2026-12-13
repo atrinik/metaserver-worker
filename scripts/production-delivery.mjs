@@ -48,6 +48,10 @@ const publicChildEnvironmentNames = [
   "LC_CTYPE", "TERM", "CI", "NO_COLOR", "FORCE_COLOR", "USER", "LOGNAME",
   "SHELL", "SSL_CERT_FILE", "SSL_CERT_DIR",
 ];
+// Wrangler sends usage metrics to Cloudflare unless told not to. Every child,
+// under every policy, gets this fixed opt-out; it is never copied from the
+// parent, so no parent value can turn telemetry back on.
+const constantChildEnvironment = Object.freeze({ WRANGLER_SEND_METRICS: "false" });
 
 class DeliveryError extends Error {}
 
@@ -795,7 +799,7 @@ export function childEnvironment(input, policy = "public") {
   } else if (policy !== "public") {
     fail("unknown subprocess environment policy");
   }
-  return environment;
+  return { ...environment, ...constantChildEnvironment };
 }
 
 export function sanitizedChildEnvironment(input) {

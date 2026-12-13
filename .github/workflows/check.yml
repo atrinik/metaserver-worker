@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Wrangler sends usage metrics to Cloudflare unless told not to; keep every
+# Wrangler run in this workflow from reporting.
+env:
+  WRANGLER_SEND_METRICS: 'false'
+
 jobs:
   verify:
     runs-on: ubuntu-24.04
