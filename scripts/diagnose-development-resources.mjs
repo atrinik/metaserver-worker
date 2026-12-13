@@ -135,7 +135,9 @@ export async function diagnoseDevelopmentResources(environment, fetcher = fetch,
       validateDiagnosticWorker(worker);
       const actual = normalize(projected);
       const expected = normalize(worker);
-      // Match the ordinary DEV fence: non-target plaintext remains pinned.
+      // Informational only: the resource fence no longer compares general
+      // plaintext for any cohort, so a PROD-variables-only mismatch here does
+      // not block delivery and is not a reason to refresh the policy.
       if (cohort.environment === "development") { delete actual.variables; delete expected.variables; }
       const fields = differentPaths(expected, actual);
       // Collection summaries must survive truncation of the legacy path list.

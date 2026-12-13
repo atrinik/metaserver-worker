@@ -11,7 +11,7 @@ import { parseDirectoryFailure } from "./directory-reconciliation-diagnostics.mj
 import { readDirectoryInterface, incompatibleDirectoryInterface } from "./directory-reconciliation-interface.mjs";
 import { deliveryFailureReason } from "./delivery-failure-reasons.mjs";
 import { parseResourcePolicy, resourcePolicyDigest as digestResourcePolicy, validateResourceConfigurations,
-  resourcePolicyReader, createResourcePolicyFence } from "./delivery-resource-policy.mjs";
+  resourcePolicyReader, createResourcePolicyFence, resourcePolicyFailureDiagnostic } from "./delivery-resource-policy.mjs";
 import { developmentWorkerNames, promotionEnvironmentNames, developmentFixture, deliveryTarget } from "./delivery-targets.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -61,7 +61,9 @@ const failureEvidence = {
 };
 
 export function deliveryFailureRecord(error, evidence) {
+  const resourcePolicy = resourcePolicyFailureDiagnostic(error);
   return {
+    ...(resourcePolicy ? { resourcePolicy } : {}),
     outcome: "production-delivery-stopped",
     reason:
       deliveryFailureReason(error) ??
