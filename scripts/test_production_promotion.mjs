@@ -20,6 +20,7 @@ const digest = "d".repeat(64);
 const repository = "atrinik/metaserver-worker";
 const now = Date.parse("2026-10-11T20:00:00Z");
 const versions = ["core-version", "publisher-version", "rendezvous-version"];
+const older = "9".repeat(40);
 function fixture() {
   const inputs = { tag: "v4.31.0", source_sha: source, artifact_digest: digest,
     configuration_digest: digest, migration_digest: digest, expected_predecessor: promotionDigest(versions) };
@@ -100,6 +101,8 @@ function fakeFetch(f, mutate = () => {}) {
       "/actions/workflows/check.yml/runs": { total_count: e.checks.length, workflow_runs: e.checks },
       "/actions/workflows/deploy-development.yml/runs": { total_count: e.developmentRuns.length, workflow_runs: e.developmentRuns },
       "/actions/runs/555/attempts/1/jobs": { total_count: e.developmentJobs.length, jobs: e.developmentJobs },
+      "/actions/runs/556/attempts/1/jobs": { total_count: (e.newerJobs ?? []).length, jobs: e.newerJobs ?? [] },
+      [`/compare/${older}...${e.tagSha}`]: e.supersedeComparison,
       "/environments/production": e.protection,
       "/actions/runs/1234/attempts/1/jobs": { total_count: e.jobs.length, jobs: e.jobs },
       "/actions/runs/1234/approvals": e.approvals,
@@ -348,17 +351,32 @@ for (const [name, modify] of [
   assert.throws(() => validatePromotionEvidence(context(f)));
 });
 
-test("only the single newest successful DEV delivery is read", async () => {
-  for (const change of [(value) => ({ ...value, workflow_runs: [...value.workflow_runs, ...value.workflow_runs], total_count: 2 }),
+test("DEV evidence is bounded and ignores deliveries that finish after this run was created", async () => {
+  for (const change of [(value) => ({ ...value, workflow_runs: Array(21).fill(value.workflow_runs[0]), total_count: 21 }),
     (value) => ({ ...value, total_count: 0 }), (value) => ({ ...value, workflow_runs: undefined })]) {
     const f = fixture();
     await assert.rejects(readPromotionEvidence(f.environment, fakeFetch(f, (path, value) =>
       path === "/actions/workflows/deploy-development.yml/runs" ? change(value) : value)), /incomplete/);
   }
+  // A newer DEV delivery of another commit completes mid-run: evidence is unchanged.
   const f = fixture();
-  const evidence = await readPromotionEvidence(f.environment, fakeFetch(f, (path, value) =>
-    path === "/actions/workflows/deploy-development.yml/runs" ? { ...value, total_count: 250 } : value));
+  f.evidence.developmentRuns.unshift({ ...structuredClone(f.evidence.developmentRuns[0]), id: 556,
+    head_sha: "e".repeat(40), updated_at: "2026-10-11T19:40:00Z" });
+  f.evidence.newerJobs = [{ name: "deploy", run_id: 556, head_sha: "e".repeat(40), status: "completed", conclusion: "success" }];
+  const evidence = await readPromotionEvidence(f.environment, fakeFetch(f));
   assert.equal(evidence.developmentRun.id, 555);
+  validatePromotionEvidence({ ...context(f), evidence });
+});
+
+test("a newer DEV run whose deploy job did not succeed does not hide an older accepting delivery", async () => {
+  const f = fixture();
+  f.evidence.developmentRuns.unshift({ ...structuredClone(f.evidence.developmentRuns[0]), id: 556 });
+  f.evidence.newerJobs = [{ name: "deploy", run_id: 556, head_sha: source, status: "completed", conclusion: "skipped" }];
+  const evidence = await readPromotionEvidence(f.environment, fakeFetch(f));
+  assert.equal(evidence.developmentRun.id, 555);
+  // A rerun is never DEV evidence.
+  const rerun = fixture(); rerun.evidence.developmentRuns[0].run_attempt = 2;
+  assert.equal((await readPromotionEvidence(rerun.environment, fakeFetch(rerun))).developmentRun, null);
 });
 
 for (const path of ["/actions/workflows/check.yml/runs",
@@ -423,16 +441,26 @@ function liveFetch(f, comparison = { status: "ahead", merge_base_commit: { sha: 
     new Response(JSON.stringify(comparison)) : base(url, request);
 }
 
-test("a newer latest release cleanly supersedes the selection before any credentialed step", async () => {
+test("a newer descendant latest release cleanly supersedes the selection before any credentialed step", async () => {
   const f = fixture();
-  f.environment.ATRINIK_PROMOTION_TAG = "v4.30.0";
+  f.environment.ATRINIK_PROMOTION_TAG = "v4.30.0"; f.environment.ATRINIK_PROMOTION_SHA = older;
+  f.evidence.supersedeComparison = { status: "ahead", merge_base_commit: { sha: older } };
   assert.deepEqual(await validatePromotionSource(options(f)),
-    { eligible: false, superseded: true, tag: "v4.30.0", sourceSha: source });
+    { eligible: false, superseded: true, tag: "v4.30.0", sourceSha: older });
   // Planning and every authority fence still fail closed on the same change.
   f.environment.GITHUB_OUTPUT = "/provider/output";
   await assert.rejects(runPromotionPlan(options(f, { loadDelivery: async () => assert.fail("no engine") })), /exact selected release/);
-  await assert.rejects(createProductionAuthority(options(f, { checkoutHead: source, dirty: false })), /changed after selection/);
+  await assert.rejects(createProductionAuthority(options(f, { checkoutHead: older, dirty: false })), /changed after selection/);
 });
+
+for (const [name, comparison] of [["older", { status: "behind", merge_base_commit: { sha: source } }],
+  ["diverged", { status: "diverged", merge_base_commit: { sha: currentMain } }]])
+  test(`a latest release that is ${name} than the selection fails instead of superseding`, async () => {
+    const f = fixture();
+    f.environment.ATRINIK_PROMOTION_TAG = "v4.32.0"; f.environment.ATRINIK_PROMOTION_SHA = older;
+    f.evidence.supersedeComparison = comparison;
+    await assert.rejects(validatePromotionSource(options(f)), /changed after selection/);
+  });
 
 test("plan emits exactly the four planned digests and never the private version IDs", async () => {
   const f = fixture(); const calls = []; let written = "";

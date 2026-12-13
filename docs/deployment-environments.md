@@ -225,9 +225,11 @@ candidate is eligible only when it is published, immutable, not a draft or
 prerelease, its tag resolves to a commit that is an ancestor of current main,
 that commit has a successful main-push `Check`, and DEV has already accepted
 it. DEV delivers only main's tip, so a later main commit can fence the
-release's own DEV run: DEV acceptance is the newest successful first-attempt
-`Deploy development` run with a successful `deploy` job, whose commit is the
-release commit or a descendant of it. A
+release's own DEV run. DEV acceptance is the newest first-attempt
+`Deploy development` run, among the 20 most recent successful ones (at most
+five job reads), that completed before this run was created and whose `deploy`
+job succeeded; its commit must be the release commit or a descendant of it.
+A delivery finishing mid-run never changes the evidence between fences. A
 release that is waiting on Check or DEV ends the run as a clean skip:
 whichever of those workflows completes later triggers another run. A draft
 left by the inactive publication gate is not yet the latest release, so the
@@ -299,9 +301,10 @@ writer that ran between plan and promote.
 A failed run never retries itself and reruns are rejected. The engine's
 existing recovery is unchanged: it stops before mutation on any fence, and a
 failed stage or canary leaves core circuits disabled and reports recovery
-`not-needed`, `proven` or `failed`. If a newer release becomes latest between
-the `validate` job and the promote job's re-authentication, the older run ends
-cleanly as `release-superseded` before any credentialed step. The next main push starts a fresh attempt
+`not-needed`, `proven` or `failed`. If a release whose commit descends from the
+selected one becomes latest between the `validate` job and the promote job's
+re-authentication, the older run ends cleanly as `release-superseded` before
+any credentialed step; any other change of the latest release fails. The next main push starts a fresh attempt
 with a fresh plan and predecessor; it promotes only the latest release, so the
 fix is a new release (fix forward). There is no rollback to an older tag through
 this workflow.

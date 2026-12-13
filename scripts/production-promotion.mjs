@@ -22,6 +22,9 @@ const triggers = Object.freeze({
 const shaPattern = /^[0-9a-f]{40}$/u;
 const digestPattern = /^[0-9a-f]{64}$/u;
 const stableTagPattern = /^v\d+\.\d+\.\d+$/u;
+// Bounded DEV evidence scan: recent successful runs, and at most this many job reads.
+const developmentScan = 20;
+const developmentJobReads = 5;
 const fields = {
   tag: "ATRINIK_PROMOTION_TAG",
   source_sha: "ATRINIK_PROMOTION_SHA",
@@ -37,7 +40,7 @@ const sourceStages = new Set(["event", "trigger", "evidence-read", "tag-resoluti
 const sourceCategories = new Set(["missing-credential", "transport", "http-rejected", "body-unavailable", "body-read",
   "body-too-large", "json-invalid", "predicate", "unknown"]);
 const sourceEndpoints = new Set(["repository", "main", "run", "latest-release", "tag", "source-ancestry",
-  "controller-ancestry", "source-checks", "development-runs", "development-ancestry", "development-jobs", "environment", "jobs", "approvals",
+  "controller-ancestry", "source-checks", "development-runs", "development-ancestry", "development-jobs", "supersede-ancestry", "environment", "jobs", "approvals",
   "operator-permission", "tag-object", "live-ancestry"]);
 const sourcePredicates = new Set(["input-fields", "input-coordinates", "trigger-context", "trigger-run",
   "execution-inputs", "run-identity", "release-provenance", "candidate-changed", "source-check", "development-acceptance",
@@ -293,22 +296,30 @@ export async function readPromotionEvidence(environment, fetcher = fetch) {
     github("operator-permission", `/collaborators/${encodeURIComponent(run.actor.login)}/permission`),
     github("source-ancestry", `/compare/${sha}...main`),
     github("source-checks", `/actions/workflows/check.yml/runs?head_sha=${sha}&event=push&branch=main&status=success&per_page=100`),
-    // Newest first; only the newest successful first-attempt DEV delivery counts.
-    github("development-runs", "/actions/workflows/deploy-development.yml/runs?branch=main&event=workflow_run&status=success&per_page=1"),
+    github("development-runs", `/actions/workflows/deploy-development.yml/runs?branch=main&event=workflow_run&status=success&per_page=${developmentScan}`),
   ]);
   const checks = boundedPage(checkPage, "workflow_runs", "source-checks", "source-inventory");
   const jobs = boundedPage(jobPage, "jobs", "jobs", "jobs-inventory");
-  if (!Array.isArray(developmentPage?.workflow_runs) || developmentPage.workflow_runs.length > 1 ||
+  if (!Array.isArray(developmentPage?.workflow_runs) || developmentPage.workflow_runs.length > developmentScan ||
       !Number.isSafeInteger(developmentPage.total_count) || developmentPage.total_count < developmentPage.workflow_runs.length)
     fail("development-runs inventory is incomplete", "inventory", "predicate", "development-runs", "development-inventory");
-  const newest = developmentPage.workflow_runs[0];
-  const developmentRun = newest && newest.path === developmentWorkflow && shaPattern.test(newest.head_sha ?? "") &&
-    Number.isSafeInteger(newest.id) && newest.id > 0 && newest.run_attempt === 1 ? newest : null;
-  const [developmentComparison, developmentJobPage] = developmentRun ? await Promise.all([
-    developmentRun.head_sha === sha ? null : github("development-ancestry", `/compare/${sha}...${developmentRun.head_sha}`),
-    github("development-jobs", `/actions/runs/${developmentRun.id}/attempts/1/jobs?per_page=100`),
-  ]) : [null, null];
-  const developmentJobs = developmentRun ? boundedPage(developmentJobPage, "jobs", "development-jobs", "development-inventory") : [];
+  // Newest first. Only first-attempt deliveries that completed before this run
+  // was created count, so a DEV delivery finishing mid-run never changes the
+  // evidence between fences. Take the newest whose deploy job succeeded.
+  const created = Date.parse(run.created_at);
+  const candidates = developmentPage.workflow_runs.filter((value) => value?.path === developmentWorkflow &&
+    shaPattern.test(value.head_sha ?? "") && Number.isSafeInteger(value.id) && value.id > 0 && value.run_attempt === 1 &&
+    completedBefore(value, created)).slice(0, developmentJobReads);
+  let developmentRun = null, developmentJobs = [], developmentComparison = null;
+  for (const candidate of candidates) {
+    const page = await github("development-jobs", `/actions/runs/${candidate.id}/attempts/1/jobs?per_page=100`);
+    const candidateJobs = boundedPage(page, "jobs", "development-jobs", "development-inventory");
+    if (!candidateJobs.some((job) => job.name === "deploy" && job.conclusion === "success")) continue;
+    developmentRun = candidate; developmentJobs = candidateJobs;
+    if (candidate.head_sha !== sha)
+      developmentComparison = await github("development-ancestry", `/compare/${sha}...${candidate.head_sha}`);
+    break;
+  }
   return { repo, branch, run, release, tagSha: sha, sourceComparison, controllerComparison, checks,
     developmentRun, developmentComparison, developmentJobs, protection, jobs, approvals, actorPermission };
 }
@@ -335,8 +346,12 @@ export async function validatePromotionSource({ environment = process.env, fetch
   // this run: its own later run promotes it. A moved tag, and any change seen by
   // a later authority fence, still fails closed.
   const latest = validatePromotionSourceEvidence({ environment, event, evidence, now: now() });
-  if (expected && latest.tag !== expected.tag)
-    return { eligible: false, superseded: true, tag: expected.tag, sourceSha: expected.sha };
+  if (expected && latest.tag !== expected.tag && latest.sha !== expected.sha) {
+    const comparison = await requestJson(`https://api.github.com/repos/${repository}/compare/${expected.sha}...${latest.sha}`,
+      environment.GITHUB_TOKEN, fetcher, "supersede-ancestry");
+    if (comparison?.status === "ahead" && comparison.merge_base_commit?.sha === expected.sha)
+      return { eligible: false, superseded: true, tag: expected.tag, sourceSha: expected.sha };
+  }
   const selected = validatePromotionSourceEvidence({ environment, event, evidence, expected, now: now() });
   const { ready, checked } = promotionReadiness({ evidence, ...selected });
   if (expected && !ready)
