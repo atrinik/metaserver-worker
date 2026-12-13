@@ -180,6 +180,13 @@
   transfers and edge 5xx within the convergence deadline, and must never grow
   Cloudflare API mutation or token handling. Resource/rule changes remain
   separately authorized operator actions.
+- `scripts/dynamic_edge_canary.py` probes the publisher and rendezvous edges
+  inside their WAF envelopes with no credential. It reuses the static
+  canary's transient classification, retries at most three fresh connections
+  within a 30 s probe deadline, retries a 5xx only when it is not the expected
+  status (never the disabled-circuit 503 proof), names only the error class in
+  retry warnings, and fails DNS, TLS verification and contract mismatches on
+  first occurrence.
 - Route every direct-hostname write through `isCanonicalHostname()` before D1.
   SQLite independently enforces the bounded ASCII representation but has no
   Unicode/IDNA tables; direct administrative hostname writes are unsupported.
