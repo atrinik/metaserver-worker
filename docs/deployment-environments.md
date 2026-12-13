@@ -156,9 +156,9 @@ provider messages or credentials are emitted. Source names are disclosure
 labels, not authority to replace the private policy with source configuration.
 Total output is bounded to 64 KiB; malformed projections or collections over
 4096 entries fail closed. A read or projection failure stops further cohorts.
-Non-target plaintext values remain pinned;
-target plaintext uses the existing resource fence exception and is not compared
-by this diagnostic. A matched result proves only that resource comparison at
+The diagnostic still reports non-target plaintext differences for information,
+but the resource fence compares general plaintext for no cohort; origins stay
+pinned. Target plaintext is not compared by this diagnostic. A matched result proves only that resource comparison at
 the time of this run, not deployment readiness, migration state or secret-value
 uniqueness. A mismatch authorizes no automatic repair or policy update.
 
@@ -404,11 +404,9 @@ A `delivery-resource-policy-rejected` record also carries a closed
 `resourcePolicy` object: the fixed check that failed (for example
 `fresh provider resource inventory drift` or `resource readback rejected`) and,
 where known, the cohort `environment`, `role`, the first differing inventory
-`field` (`resources`, `services`, `origins`, `variables`, `routes`, `secrets`),
-the read `endpoint` (`settings`, `routes`, `domains`) and `httpStatus`. It never
-contains a value, identifier, token or provider text. A drift in a non-target
-cohort's `variables` means the private policy's pinned plaintext for that
-cohort no longer matches live state and needs a reviewed policy refresh.
+`field` (`resources`, `services`, `origins`, `routes`, `secrets`), the read
+`endpoint` (`settings`, `routes`, `domains`) and `httpStatus`. It never
+contains a value, identifier, token or provider text.
 
 A pending/divergent schema, drifted binding/secret/domain, wrong account, stale
 source, unmatched predecessor or ambiguous write stops mutation. Preserve
