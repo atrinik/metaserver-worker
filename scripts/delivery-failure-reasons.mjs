@@ -10,7 +10,6 @@ const allowed = new Set([
   "development-authority-environment-rejected",
   "development-authority-github-read-rejected",
   "delivery-resource-policy-rejected",
-  "production-rate-bootstrap-rejected",
 ]);
 const reasons = new WeakMap();
 

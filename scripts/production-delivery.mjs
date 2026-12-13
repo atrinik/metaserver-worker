@@ -1,6 +1,4 @@
-import { createRetirementCohortGuard } from "./production-retirement-cohort.mjs";
 import { createProductionReadPacer, productionReadFailure } from "./production-read-pacing.mjs";
-import { markRetirementFailure, retirementFailureDiagnostic, preserveRetirementFailure, markCallerObservationFailure, callerObservationFailureDiagnostic } from "./production-retirement-diagnostics.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -11,11 +9,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parseDirectoryFailure } from "./directory-reconciliation-diagnostics.mjs";
 import { readDirectoryInterface, incompatibleDirectoryInterface } from "./directory-reconciliation-interface.mjs";
-import { retireCallerSecrets, observeSecretFreeCaller, createCallerRetirementReader, createCallerRetirementPatch, callerRetirementDigest, verifyCallerRetirementPostV4, requireRetiredCallerProof } from "./production-caller-retirement.mjs";
-import { createDurableCallerRetirementRecorder, recoveryArtifactFailureReason } from "./production-recovery-artifacts.mjs";
 import { deliveryFailureReason } from "./delivery-failure-reasons.mjs";
-import { loadCallerRetirementQualification, requireCallerRetirementQualification } from "./production-retirement-qualification.mjs";
-import { validateRateBootstrap, legacyCallerSecrets, bootstrapCallerDispositions } from "./production-rate-bootstrap.mjs";
 import { parseResourcePolicy, resourcePolicyDigest as digestResourcePolicy, validateResourceConfigurations,
   resourcePolicyReader, createResourcePolicyFence } from "./delivery-resource-policy.mjs";
 import { developmentWorkerNames, promotionEnvironmentNames, developmentFixture, deliveryTarget } from "./delivery-targets.mjs";
@@ -67,14 +61,9 @@ const failureEvidence = {
 };
 
 export function deliveryFailureRecord(error, evidence) {
-  const retirement = retirementFailureDiagnostic(error);
-  const callerObservation = callerObservationFailureDiagnostic(error);
   return {
-    ...(retirement ? { retirement } : {}),
-    ...(callerObservation ? { callerObservation } : {}),
     outcome: "production-delivery-stopped",
     reason:
-      recoveryArtifactFailureReason(error) ??
       deliveryFailureReason(error) ??
       (error instanceof DeliveryError ? error.message : "unexpected-internal-error"),
     sourceSha: evidence.sourceSha,
@@ -762,10 +751,10 @@ export async function orchestrateDelivery({
       try {
         await recover(error);
       } catch {
-        throw preserveRetirementFailure(new DeliveryError(
+        throw new DeliveryError(
           `production delivery stopped and disabled-circuit recovery was not proven; ` +
           `initial failure: ${initialFailure}`,
-        ), error);
+        );
       }
     }
     throw error;
@@ -1155,9 +1144,7 @@ async function buildPlan(
   stagedConfigs = configs,
   resourcePolicy = null,
   directoryInterface,
-  retirementQualification = null,
 ) {
-  const qualificationInput = retirementQualificationPlanInput(resourcePolicy, configs[0].account_id, retirementQualification);
   if (!directoryInterface?.digest) fail(incompatibleDirectoryInterface);
   const migrations = await migrationLedger();
   const bundles = await bundleWorkers(configPaths);
@@ -1173,7 +1160,6 @@ async function buildPlan(
   const deploy = sha256Json({
     schemaVersion: contract.schemaVersion,
     resourcePolicyDigest: resourcePolicy ? digestResourcePolicy(resourcePolicy) : null,
-    ...qualificationInput,
     directoryInterfaceDigest: directoryInterface.digest,
     provider: contract.provider,
     repository: contract.repository,
@@ -1200,7 +1186,6 @@ async function buildPlan(
   return {
     deploy,
     directoryInterfaceDigest: directoryInterface.digest,
-    ...qualificationInput,
     controls,
     stagedControls,
     configurations,
@@ -1310,7 +1295,6 @@ export function selectApiHandoffRoles(
   workers,
   liveControlPlanes,
   annotations,
-  { bootstrap = false } = {},
 ) {
   if (
     !Array.isArray(workers) ||
@@ -1328,130 +1312,9 @@ export function selectApiHandoffRoles(
       // Call only after live control-plane, annotation, migration and predecessor
       // validation. API-created versions can retain valid delivery annotations;
       // Wrangler's API provenance confirmation is independent of those messages.
-      if (annotations[index] === null) return [worker.role];
-      if (bootstrap !== true || !["publisher", "rendezvous"].includes(worker.role)) return [];
-      if (annotations[index]?.role !== worker.role)
-        fail("API handoff version annotation role mismatch");
-      return [worker.role];
+      return annotations[index] === null ? [worker.role] : [];
     }),
   );
-}
-
-// Durable receipt publication and the post-write resource fence may outlive the
-// original snapshot's handoff age. Read again without changing that receipt or
-// its process-local proof; before cohort admission, preserve its complete graph
-// even when this is the first retirement and the cohort has no baseline yet.
-export async function acceptCallerRetirement({
-  result, read, cohort, role, scope, selectedIdentity, now = Date.now,
-}) {
-  try {
-    const identity = requireRetiredCallerProof({ proof: result?.proof, role, scope, selectedIdentity });
-    if (identity.snapshotDigest !== callerRetirementDigest(result.snapshot))
-      fail("API handoff retirement snapshot changed after receipt");
-    const peersDigest = callerRetirementDigest(result.snapshot.peers);
-    const snapshot = await read();
-    if (callerRetirementDigest(snapshot.peers) !== peersDigest)
-      fail("retirement peer graph changed after receipt");
-    cohort.acceptRetirement({ snapshot, proof: result.proof, role, selectedIdentity, now });
-    return result;
-  } catch (error) { throw markRetirementFailure(error, "postverify", "response-accepted"); }
-}
-
-export async function completeCallerRetirement({
-  role, retire, confirm, verify, apiHandoffRoles, scope, selectedIdentity,
-}) {
-  if (!["publisher", "rendezvous"].includes(role))
-    fail("API handoff retirement role is invalid");
-  const result = await retire();
-  try {
-    const identity = requireRetiredCallerProof({ proof: result?.proof, role, scope, selectedIdentity });
-    if (identity.snapshotDigest !== callerRetirementDigest(result.snapshot))
-      fail("API handoff retirement snapshot changed after receipt");
-    confirm();
-    const fresh = await verify(result.proof);
-    const retiredVersion = result?.snapshot?.activeVersion;
-    if (typeof retiredVersion !== "string" || !uuidPattern.test(retiredVersion) ||
-        fresh?.versionId !== retiredVersion)
-      fail("API handoff retirement version changed or is missing");
-    const serviceSource = result?.snapshot?.control?.environment?.script?.last_deployed_from;
-    const resourceSource = result?.snapshot?.resources?.script?.last_deployed_from;
-    if (serviceSource !== resourceSource || !["api", "wrangler"].includes(serviceSource))
-      fail("API handoff retirement provenance is invalid");
-    // Retirement may preserve Wrangler provenance. Use the verified new version,
-    // replacing any exception retained from the predecessor before staging.
-    if (serviceSource === "api") apiHandoffRoles.add(role);
-    else apiHandoffRoles.delete(role);
-    return Object.freeze({ kind: "retired", role, versionId: retiredVersion, provenance: serviceSource, retirementProof: result.proof });
-  } catch (error) {
-    throw markRetirementFailure(error, "postverify", "response-accepted");
-  }
-}
-
-// This path observes a newly staged version and never completes a retirement.
-// Its diagnostic state must not imply that a secrets PATCH was accepted.
-export async function completeSecretFreeCallerObservation({ role, observe, verify, apiHandoffRoles }) {
-  let stage = "observation-proof";
-  try {
-  if (!["publisher", "rendezvous"].includes(role)) fail("secret-free observation role is invalid");
-  const result = await observe();
-  const snapshot = result?.snapshot, observation = result?.observation;
-  stage = "version-readback";
-  const fresh = await verify();
-  stage = "version-proof";
-  if (observation?.status !== "observed-new-disabled-secret-free-caller" || observation.role !== role ||
-      observation.mutationState !== "not-invoked" || observation.retirementArtifacts !== 0 ||
-      !uuidPattern.test(snapshot?.activeVersion ?? "") || observation.versionId !== snapshot.activeVersion ||
-      fresh?.versionId !== snapshot.activeVersion)
-    fail("secret-free observation version changed or is missing");
-  stage = "provenance-proof";
-  const provenance = snapshot.control?.environment?.script?.last_deployed_from;
-  if (provenance !== "wrangler" || snapshot.resources?.script?.last_deployed_from !== provenance)
-    fail("secret-free observation requires fresh Wrangler provenance");
-  apiHandoffRoles.delete(role);
-  return Object.freeze({ kind: "observed-secret-free", role, versionId: snapshot.activeVersion, provenance,
-    observation });
-  } catch (error) { throw markCallerObservationFailure(error, "staged-observation", stage); }
-}
-
-export async function prepareBootstrapCallerHandoff({ disposition, role, observe, retire, confirm, verify, apiHandoffRoles, scope, selectedIdentity }) {
-  if (disposition?.role !== role) fail("bootstrap caller disposition role mismatch");
-  if (disposition.operation === "observe-secret-free" && disposition.retirementArtifacts === 0 &&
-      sameValues(disposition.baselineSecrets, []))
-    return completeSecretFreeCallerObservation({ role, observe, verify, apiHandoffRoles });
-  if (disposition.operation === "retire-pair" && disposition.retirementArtifacts === 2 &&
-      sameValues(disposition.baselineSecrets, legacyCallerSecrets))
-    return completeCallerRetirement({ role, retire, confirm, verify, apiHandoffRoles, scope, selectedIdentity });
-  fail("bootstrap caller disposition invalid");
-}
-
-export async function verifyCallerActivationHandoff({ role, proof, verify, authorize, scope, selectedIdentity }) {
-  let stage = "activation-proof";
-  try {
-    if (!["publisher", "rendezvous"].includes(role) || proof?.role !== role ||
-        !["retired", "observed-secret-free"].includes(proof.kind) ||
-        typeof proof.versionId !== "string" || !uuidPattern.test(proof.versionId) ||
-        !["api", "wrangler"].includes(proof.provenance))
-      fail("API handoff activation proof is invalid");
-    if (proof.kind === "retired") {
-      const identity = requireRetiredCallerProof({ proof: proof.retirementProof, role, scope, selectedIdentity });
-      if (proof.versionId !== identity.versionId || proof.provenance !== identity.provenance)
-        fail("API handoff activation receipt identity changed");
-    }
-    stage = "version-readback";
-    const active = await verify(proof.retirementProof);
-    stage = "version-proof";
-    if (active?.versionId !== proof.versionId)
-      fail("API handoff activation version changed or is missing");
-    // Keep source authority fresh at the mutation without another resource sweep
-    // after this exact-version readback.
-    stage = "final-authority";
-    await authorize();
-    return proof.provenance === "api";
-  } catch (error) {
-    if (proof?.kind === "retired") throw markRetirementFailure(error, "postverify", "response-accepted");
-    if (proof?.kind === "observed-secret-free") throw markCallerObservationFailure(error, "activation", stage);
-    throw error;
-  }
 }
 
 // A child cannot turn syntax-valid CI variables into live authority. Independently
@@ -1494,8 +1357,7 @@ export async function assertDirectoryBuildContext(config, environment = process.
   const authority = await createDeliveryAuthority(contract, environment, { directory: true, fetcher });
   const policy = parseResourcePolicy(environment.ATRINIK_DELIVERY_RESOURCE_POLICY, target, config.account_id);
   const resourceTransition = createResourcePolicyFence(policy, { target, accountId: config.account_id,
-    readWorker: resourcePolicyReader(environment, fetcher), sourceSha: authority.sourceSha,
-    expectedPredecessor: environment.ATRINIK_PROMOTION_PREDECESSOR, completedBootstrap: true });
+    readWorker: resourcePolicyReader(environment, fetcher) });
   await fenceDeliveryMutation(authority, () => resourceTransition.fence());
 }
 
@@ -1787,153 +1649,6 @@ async function deployWorker(
   return message;
 }
 
-export function verifyBootstrapCallerPredecessor(expectedVersion, worker, active, { config } = {}) {
-  const bindings = active.version?.resources?.bindings;
-  if (!["publisher", "rendezvous"].includes(worker.role) || active.versionId !== expectedVersion ||
-      !Array.isArray(bindings)) fail("bootstrap caller predecessor changed before staging");
-  const variables = bindings.filter(value => value.type === "plain_text")
-    .map(value => ({ binding: value.name, value: value.text })).sort((a, b) => a.binding.localeCompare(b.binding));
-  if (!sameJson(variables, [...worker.variables].sort((a, b) => a.binding.localeCompare(b.binding))) ||
-      !sameValues(remoteSecretNames(active.version), worker.secrets))
-    fail("bootstrap caller predecessor authority changed before staging");
-  if (worker.secrets.length === 0) {
-    if (!config) fail("secret-free bootstrap predecessor configuration missing");
-    validateReadback(worker, config, active);
-  }
-}
-
-// Prove the uploaded, disabled selected artifact before deleting any retained
-// predecessor secret. A self-reported version message is not module-byte proof.
-export function verifyStagedCallerRetirement({ worker, config, expectedMessage, sourceSha,
-  bundleDigest, snapshot, retired, expectedZoneId, predecessor }) {
-  if (!["publisher", "rendezvous"].includes(worker.role) || snapshot.accountId !== config.account_id ||
-      snapshot.name !== config.name || snapshot.activeVersion !== snapshot.latestVersion ||
-      (predecessor ?? snapshot).settings?.annotations?.["workers/tag"] !== sourceSha ||
-      snapshot.code?.modules?.length !== 1 || snapshot.code.modules[0].sha256 !== bundleDigest ||
-      !["PUBLISH_ENABLED", "GAME_PUBLISH_ENABLED", "RENDEZVOUS_ENABLED"].filter(key => key in config.vars)
-        .every(key => config.vars[key] === "disabled"))
-    fail("selected disabled caller module identity drift");
-  const expected = { ...config, secrets: { required: retired ? [] : [...legacyCallerSecrets] } };
-  const active = { versionId: snapshot.activeVersion,
-    version: { resources: snapshot.resources, annotations: snapshot.settings.annotations } };
-  if (predecessor) {
-    if (!retired || predecessor.settings.annotations["workers/message"] !== expectedMessage)
-      fail("retired predecessor annotation mismatch");
-    verifyCallerRetirementPostV4(worker.role, predecessor, snapshot);
-    validateReadbackConfiguration(worker, expected, active);
-  } else validateReadback(worker, expected, active, expectedMessage);
-  validateLiveControlPlane(worker, config, {
-    routes: snapshot.control.routes, customDomains: snapshot.control.domains,
-    subdomainStatus: snapshot.control.subdomain, serviceEnvironment: snapshot.control.environment,
-    cronTriggers: snapshot.control.schedules,
-  }, { expectedZoneId });
-  return true;
-}
-
-// This path is available only for an actual, receipt-bound retirement in this run.
-// The returned topology identity belongs to the authenticated predecessor; remote
-// annotations remain their exact observed object and are never reconstructed.
-export function verifyRetiredCallerReadback({ worker, config, snapshot, proof, scope, selectedIdentity,
-  expectedMessage, expectedZoneId, now = Date.now }) {
-  const identity = requireRetiredCallerProof({ proof, role: worker.role, scope, selectedIdentity, snapshot, now });
-  if (selectedIdentity.configurationDigest !== callerRetirementDigest(config) ||
-      identity.message !== expectedMessage || snapshot.accountId !== config.account_id || snapshot.name !== config.name)
-    fail("retired selected configuration identity drift");
-  validateReadbackConfiguration(worker, config, { version: { resources: snapshot.resources } });
-  validateLiveControlPlane(worker, config, {
-    routes: snapshot.control.routes, customDomains: snapshot.control.domains,
-    subdomainStatus: snapshot.control.subdomain, serviceEnvironment: snapshot.control.environment,
-    cronTriggers: snapshot.control.schedules,
-  }, { expectedZoneId });
-  return { versionId: identity.versionId, predecessorIdentity: parseLiveVersionMessage(identity.message, worker.role) };
-}
-
-// Closed upload delta for a caller which is a peer of a still-retired caller.
-// Configuration/annotation/module checks are necessary but cannot authorize
-// unrelated settings, provider metadata, route or service-control changes.
-export function verifyRetirementPeerUploadPreservation({ previous, current, config, versionId,
-  bundleDigest, expectedMessage, sourceSha, startedAt, capturedAt }) {
-  const uuid = value => uuidPattern.test(value ?? "");
-  if (!Number.isFinite(startedAt) || !Number.isFinite(capturedAt) || capturedAt < startedAt ||
-      !uuid(versionId) || versionId === previous.activeVersion || current.activeVersion !== versionId ||
-      current.latestVersion !== versionId || !uuid(current.deploymentId) || current.deploymentId === previous.deploymentId ||
-      current.code?.modules?.length !== 1 || current.code.modules[0].sha256 !== bundleDigest ||
-      !/^[a-f0-9]{64}$/u.test(current.code.etag ?? "") || current.resources?.script?.etag !== current.code.etag)
-    fail("retirement peer upload identity drift");
-  const module = current.code.modules[0];
-  if (!sameValues(Object.keys(module), ["name", "type", "sha256", "bytes"]) ||
-      typeof module.name !== "string" || !module.name || module.type !== "application/javascript+module" ||
-      !Number.isSafeInteger(module.bytes) || module.bytes < 1 || module.bytes > 8 * 1024 * 1024)
-    fail("retirement peer module representation drift");
-  const expected = structuredClone(previous);
-  for (const key of ["activeVersion", "latestVersion", "deploymentId"]) expected[key] = current[key];
-  expected.code = structuredClone(current.code);
-  if (!sameValues(Object.keys(expected.code), ["etag", "modules"])) fail("retirement peer code metadata drift");
-  const annotations = { "workers/tag": sourceSha, "workers/message": expectedMessage, "workers/triggered_by": "version_upload" };
-  expected.settings.annotations = annotations;
-  expected.versionAnnotations = annotations;
-  const bindingFields = expectedRemoteBindings(config);
-  const rows = current.resources.bindings;
-  if (!Array.isArray(rows) || rows.length !== bindingFields.size || new Set(rows.map(row => row.name)).size !== rows.length)
-    fail("retirement peer binding inventory drift");
-  const expectedBindings = rows.map(row => {
-    const fields = bindingFields.get(row.name);
-    if (!fields || !["plain_text", "secret_text", "service", "ratelimit"].includes(fields.type))
-      fail("retirement peer gained state authority");
-    const binding = { name: row.name, ...fields };
-    if (fields.type === "service" && Object.hasOwn(row, "environment")) binding.environment = "production";
-    return binding;
-  });
-  expected.settings.bindings = expected.resources.bindings = expectedBindings;
-  // Preserve optional settings projection presence, but update the two runtime
-  // inputs only to selected configuration values when the provider exposes them.
-  for (const key of ["compatibility_date", "compatibility_flags"]) {
-    if (Object.hasOwn(previous.settings, key)) expected.settings[key] = structuredClone(config[key]);
-  }
-  const runtime = expected.resources.script_runtime;
-  if (!runtime) fail("retirement peer runtime missing");
-  runtime.compatibility_date = config.compatibility_date;
-  runtime.compatibility_flags = structuredClone(config.compatibility_flags ?? []);
-  if (Object.hasOwn(runtime, "exports")) runtime.exports = structuredClone(config.exports ?? {});
-  if (Object.hasOwn(previous.settings, "observability")) {
-    if (!sameJson(normalizeLiveObservability(current.settings.observability), config.observability))
-      fail("retirement peer settings observability drift");
-    expected.settings.observability = structuredClone(current.settings.observability);
-  }
-  expected.resources.script.etag = current.code.etag;
-  expected.resources.script.last_deployed_from = "wrangler";
-  const oldEnvironment = previous.control.environment, environment = current.control.environment;
-  const target = expected.control.environment;
-  if (!oldEnvironment?.script || !environment?.script) fail("retirement peer service metadata missing");
-  const time = value => {
-    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/u.test(value) ||
-        !Number.isFinite(Date.parse(value))) fail("retirement peer service timestamp invalid");
-    return Date.parse(value);
-  };
-  for (const [old, actual, next] of [[oldEnvironment, environment, target],
-    [oldEnvironment.script, environment.script, target.script]]) {
-    if (old.modified_on !== actual.modified_on) {
-      const modified = time(actual.modified_on);
-      if (modified < time(old.modified_on) || modified < startedAt || modified > capturedAt)
-        fail("retirement peer modification outside owned upload window");
-      next.modified_on = actual.modified_on;
-    }
-  }
-  target.script.etag = current.code.etag;
-  target.script.last_deployed_from = "wrangler";
-  if (!sameJson(normalizeLiveObservability(environment.script.observability), config.observability))
-    fail("retirement peer observability drift");
-  target.script.observability = structuredClone(environment.script.observability);
-  target.script.compatibility_date = config.compatibility_date;
-  target.script.compatibility_flags = structuredClone(config.compatibility_flags ?? []);
-  if (oldEnvironment.script.deployment_id === "") target.script.deployment_id = "";
-  else if (oldEnvironment.script.deployment_id === previous.activeVersion) target.script.deployment_id = versionId;
-  else if (oldEnvironment.script.deployment_id === previous.deploymentId) target.script.deployment_id = current.deploymentId;
-  else fail("retirement peer previous deployment metadata unbound");
-  if (!sameJson(expected, current)) fail("retirement peer upload preservation mismatch");
-  return true;
-}
-
 export function resolveProductionCanaryCommand(canary, configs) {
   const roleIndex = {
     "publisher-service-binding": 1,
@@ -2062,18 +1777,6 @@ async function validateCheckedIn(contract) {
   return { paths, configs };
 }
 
-export function retirementQualificationPlanInput(policy, accountId, qualification) {
-  if (!policy?.productionBootstrap || !Object.values(bootstrapCallerDispositions(policy, "production"))
-    .some(value => value.operation === "retire-pair")) return {};
-  return { providerQualificationDigest: requireCallerRetirementQualification(qualification, accountId) };
-}
-
-export async function qualifyBootstrapRetirement(policy, target, accountId) {
-  const dispositions = bootstrapCallerDispositions(policy, target);
-  if (!Object.values(dispositions).some(value => value.operation === "retire-pair")) return null;
-  return loadCallerRetirementQualification({ accountId });
-}
-
 export async function runDelivery({ target = "production", sourceRoot, mode = "deploy" } = {}) {
   if (deliveryRunning) fail("delivery engine is already running");
   if (!["development", "production"].includes(target) ||
@@ -2148,15 +1851,12 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
       const configs = await Promise.all(protectedInputs.configPaths.map(readJsonc));
       validateTopology(contract, configs, { production: true });
       const policy = parseResourcePolicy(process.env.ATRINIK_DELIVERY_RESOURCE_POLICY, target, configs[0].account_id);
-      validateRateBootstrap(policy, target, { sourceSha,
-        expectedPredecessor: process.env.ATRINIK_PROMOTION_PREDECESSOR });
       validateResourceConfigurations(policy, target, configs);
-      const retirementQualification = await qualifyBootstrapRetirement(policy, target, configs[0].account_id);
       const { stagedConfigs, stagedPaths } = await materializeStagedConfigurations(
         protectedInputs.directory, configs, contract.workers);
       const plan = await buildPlan(contract, protectedInputs.configPaths, configs,
         contract.workers.map(({ requiredSecrets }) => sorted(requiredSecrets)), stagedPaths, stagedConfigs, policy,
-        directoryInterface, retirementQualification);
+        directoryInterface);
       const result = { outcome: "planned", mutation: false, environment: target, sourceSha,
         deployableDigest: plan.deploy, configDigest: plan.configDigest,
         migrationDigest: plan.migrationDigest, bundles: plan.bundles };
@@ -2190,23 +1890,8 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
   validateResourceConfigurations(policy, target, configs);
   validateResourceConfigurations(policy, target, stagedConfigs);
   const resourceTransition = createResourcePolicyFence(policy, { target, accountId: configs[0].account_id,
-    readWorker: resourcePolicyReader(process.env, deliveryFetch), sourceSha,
-    expectedPredecessor: process.env.ATRINIK_PROMOTION_PREDECESSOR });
+    readWorker: resourcePolicyReader(process.env, deliveryFetch) });
   const resourceFence = () => resourceTransition.fence();
-  const bootstrap = validateRateBootstrap(policy, target, { sourceSha,
-    expectedPredecessor: process.env.ATRINIK_PROMOTION_PREDECESSOR });
-  const callerDispositions = bootstrapCallerDispositions(policy, target, { sourceSha,
-    expectedPredecessor: process.env.ATRINIK_PROMOTION_PREDECESSOR });
-  // Fail before plan generation, provider inventory, artifact setup or staging.
-  const retirementQualification = await qualifyBootstrapRetirement(policy, target, configs[0].account_id);
-  const secretFreeBaseline = index => bootstrap && index > 0 &&
-    callerDispositions[contract.workers[index].role].operation === "observe-secret-free";
-  const predecessorConfig = index => bootstrap && index > 0
-    ? { ...(secretFreeBaseline(index) ? stagedConfigs[index] : configs[index]),
-      secrets: { required: [...callerDispositions[contract.workers[index].role].baselineSecrets] } } : configs[index];
-  const stagedReadbackConfig = index => bootstrap && index > 0
-    ? { ...stagedConfigs[index], secrets: { required: [...callerDispositions[contract.workers[index].role].baselineSecrets] } }
-    : stagedConfigs[index];
   for (const [index, config] of configs.entries()) {
     if (config.account_id !== process.env.CLOUDFLARE_ACCOUNT_ID)
       fail(`${contract.workers[index].role} account identity drift`);
@@ -2223,7 +1908,6 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
     stagedConfigs,
     policy,
     directoryInterface,
-    retirementQualification,
   );
   failureEvidence.deployableDigest = plan.deploy;
   await authority.validatePlan(plan);
@@ -2243,93 +1927,23 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
     );
     liveControlPlanes.push(live);
     validateLiveControlPlane(worker, configs[index], live, {
-      exactRuntime: Boolean(secretFreeBaseline(index)),
+      exactRuntime: false,
       expectedZoneId: configs[0].vars.DIRECTORY_CACHE_ZONE_ID,
     });
     const value = await readActive(configPaths[index]);
     predecessorVersions.push(value.versionId);
     annotations.push(
-      validateReadback(worker, predecessorConfig(index), value, null, { exact: Boolean(secretFreeBaseline(index)) }),
+      validateReadback(worker, configs[index], value, null, { exact: false }),
     );
   }
   await authority.validatePredecessor(annotations, { versions: predecessorVersions, workers: contract.workers });
   const decision = deliveryDecision(annotations, plan, target === "production" ? { sourceSha } : {});
-  if (bootstrap && decision !== "deploy") fail("production bootstrap requires a new staged deployment");
-  const apiHandoffRoles = selectApiHandoffRoles(
-    contract.workers,
-    liveControlPlanes,
-    annotations,
-    { bootstrap: Boolean(bootstrap) },
-  );
+  const apiHandoffRoles = selectApiHandoffRoles(contract.workers, liveControlPlanes, annotations);
   const expectedStagedMessages = new Map();
   const expectedActiveMessages = new Map();
   let finalReadback = [];
   let coreStaged = false;
-  const retirementRecorders = new Map();
-  const retiredCallerHandoffs = new Map();
-  const retiredCallerReaders = new Map();
-  const retirementIdentities = new Map();
-  const retirementScope = Object.freeze({});
-  const pendingRetiredRoles = new Set();
-  const callerUploadStartedAt = new Map();
-  const retirementCohort = createRetirementCohortGuard({ accountId: configs[0].account_id, scope: retirementScope });
-  let bootstrapEvidenceDirectory;
-  if (bootstrap) {
-    if (typeof authority.authorize !== "function") fail("bootstrap source handoff authority unavailable");
-    bootstrapEvidenceDirectory = await mkdtemp(resolve(process.env.RUNNER_TEMP ?? tmpdir(), "atrinik-bootstrap-evidence-"));
-    await chmod(bootstrapEvidenceDirectory, 0o700);
-    // Validate recovery ownership and runtime capability before the first upload.
-    // Only finalized encrypted artifacts can authorize a retirement PATCH.
-    for (const role of ["publisher", "rendezvous"]) {
-      if (callerDispositions[role].operation !== "retire-pair") continue;
-      retirementRecorders.set(role, await createDurableCallerRetirementRecorder({
-        directory: bootstrapEvidenceDirectory, role, recovery: bootstrap.recovery,
-        publicKey: process.env.ATRINIK_PRODUCTION_RECOVERY_PUBLIC_KEY,
-        context: { repository: process.env.GITHUB_REPOSITORY,
-          runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
-          controllerSha: process.env.GITHUB_SHA, sourceSha, deployableDigest: plan.deploy },
-      }));
-    }
-  }
   const fence = () => fenceDeliveryMutation(authority, resourceFence);
-  const readRetiredCaller = async (worker, index, proof) => {
-    try {
-      await fence();
-      const snapshot = await retiredCallerReaders.get(worker.role)();
-      retirementCohort.check(snapshot);
-      return verifyRetiredCallerReadback({ worker, config: stagedConfigs[index], snapshot, proof,
-        scope: retirementScope, selectedIdentity: retirementIdentities.get(worker.role),
-        expectedMessage: expectedStagedMessages.get(worker.role), expectedZoneId: configs[0].vars.DIRECTORY_CACHE_ZONE_ID });
-    } catch (error) { throw markRetirementFailure(error, "postverify", "response-accepted"); }
-  };
-  const recordRetirementPeerUpload = async (worker, index, active, phase) => {
-    if (!pendingRetiredRoles.size) return;
-    const config = phase === "staged" ? stagedReadbackConfig(index) : configs[index];
-    const expectedMessage = (phase === "staged" ? expectedStagedMessages : expectedActiveMessages).get(worker.role);
-    const bundleDigest = (phase === "staged" ? plan.stagedBundles : plan.bundles)[index];
-    retirementCohort.recordUpload({ name: config.name, versionId: active.versionId, validate: (snapshot, previous, capturedAt) => {
-      if (snapshot.settings.annotations?.["workers/tag"] !== sourceSha ||
-          !sameJson(snapshot.settings.annotations, snapshot.versionAnnotations) ||
-          !sameJson(snapshot.settings.bindings, snapshot.resources.bindings) ||
-          snapshot.settings.annotations?.["workers/triggered_by"] !== "version_upload" ||
-          snapshot.code.modules.length !== 1 || snapshot.code.modules[0].sha256 !== bundleDigest)
-        fail("retirement peer uploaded module or annotation drift");
-      validateReadback(worker, config, { versionId: snapshot.activeVersion,
-        version: { resources: snapshot.resources, annotations: snapshot.settings.annotations } }, expectedMessage);
-      validateLiveControlPlane(worker, config, { routes: snapshot.control.routes, customDomains: snapshot.control.domains,
-        subdomainStatus: snapshot.control.subdomain, serviceEnvironment: snapshot.control.environment,
-        cronTriggers: snapshot.control.schedules }, { expectedZoneId: configs[0].vars.DIRECTORY_CACHE_ZONE_ID });
-      verifyRetirementPeerUploadPreservation({ previous, current: snapshot, config,
-        versionId: active.versionId, bundleDigest, expectedMessage, sourceSha,
-        startedAt: callerUploadStartedAt.get(worker.role), capturedAt });
-      return true;
-    } });
-    // Admit the complete changed graph immediately after this owned readback,
-    // before any following role can open a second transition slot.
-    const pendingRole = [...pendingRetiredRoles][0];
-    const pendingIndex = contract.workers.findIndex(value => value.role === pendingRole);
-    await readRetiredCaller(contract.workers[pendingIndex], pendingIndex, retiredCallerHandoffs.get(pendingRole).retirementProof);
-  };
   const outcome = await orchestrateDelivery({
     workers: contract.workers,
     decision,
@@ -2339,22 +1953,13 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
       for (const [index, worker] of contract.workers.entries()) {
         const active = await readActive(configPaths[index]);
         current.versions.push(active.versionId);
-        current.annotations.push(validateReadback(worker, predecessorConfig(index), active, null, { exact: Boolean(secretFreeBaseline(index)) }));
+        current.annotations.push(validateReadback(worker, configs[index], active, null, { exact: false }));
       }
       return current;
     }, (currentAnnotations, current) => authority.validatePredecessor(currentAnnotations,
       { ...current, workers: contract.workers })),
     deployStaged: async (worker, index) => {
-      if (bootstrap && index > 0) {
-        const predecessor = await readActive(configPaths[index]);
-        const expected = policy.cohorts.find(cohort => cohort.environment === target).workers[index];
-        verifyBootstrapCallerPredecessor(bootstrap.predecessorVersions[index], expected, predecessor,
-          { config: stagedConfigs[index] });
-        await authority.authorize();
-      }
-      if (index === 0) resourceTransition.beginCoreUpload();
       failureEvidence.failedRole = `staged:${worker.role}`;
-      callerUploadStartedAt.set(worker.role, Date.now());
       expectedStagedMessages.set(
         worker.role,
         await deployStagedWithRecoveryIntent(
@@ -2369,11 +1974,10 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
       );
     },
     readbackStaged: async (worker, index) => {
-      if (index === 0) resourceTransition.confirmCoreAdded();
       const uploaded = await readActive(stagedPaths[index]);
       validateReadback(
         worker,
-        stagedReadbackConfig(index),
+        stagedConfigs[index],
         uploaded,
         expectedStagedMessages.get(worker.role),
       );
@@ -2383,76 +1987,11 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
         await readLiveControlPlane(worker, process.env.CLOUDFLARE_ACCOUNT_ID),
         { expectedZoneId: configs[0].vars.DIRECTORY_CACHE_ZONE_ID },
       );
-      await recordRetirementPeerUpload(worker, index, uploaded, "staged");
-      if (bootstrap && index > 0) {
-        const disposition = callerDispositions[worker.role];
-        failureEvidence.failedRole = `${disposition.operation === "retire-pair" ? "retirement" : "observation"}:${worker.role}`;
-        const accountId = configs[0].account_id;
-        const read = createCallerRetirementReader({ accountId,
-          token: process.env.ATRINIK_DELIVERY_RESOURCE_READ_TOKEN, role: worker.role, fetcher: deliveryFetch });
-        retiredCallerReaders.set(worker.role, read);
-        const selectedIdentity = { sourceSha, deployableDigest: plan.deploy,
-          configurationDigest: callerRetirementDigest(stagedConfigs[index]), bundleDigest: plan.stagedBundles[index],
-          uploadedVersion: uploaded.versionId, controllerSha: process.env.GITHUB_SHA,
-          runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT };
-        retirementIdentities.set(worker.role, selectedIdentity);
-        const verifyStaged = (snapshot, { retired, predecessor }) => {
-          if (!retired || disposition.operation === "observe-secret-free") retirementCohort.check(snapshot);
-          if ((!retired || disposition.operation === "observe-secret-free") && snapshot.activeVersion !== uploaded.versionId)
-            fail("new staged caller version changed before observation");
-          return verifyStagedCallerRetirement({ worker, config: stagedConfigs[index], sourceSha,
-            bundleDigest: plan.stagedBundles[index], expectedMessage: expectedStagedMessages.get(worker.role),
-            snapshot, retired, predecessor, expectedZoneId: configs[0].vars.DIRECTORY_CACHE_ZONE_ID });
-        };
-        const handoff = await prepareBootstrapCallerHandoff({
-          disposition, scope: retirementScope, selectedIdentity,
-          role: worker.role,
-          apiHandoffRoles,
-          observe: () => observeSecretFreeCaller({ role: worker.role, read, fence, verifyStaged }),
-          retire: async () => {
-            resourceTransition.beginCallerRetirement(worker.role);
-            try {
-              const result = await retireCallerSecrets({
-                role: worker.role, scope: retirementScope, selectedIdentity, fence, authorize: authority.authorize, qualification: retirementQualification,
-                read,
-                patch: createCallerRetirementPatch({ accountId,
-                  token: process.env.CLOUDFLARE_API_TOKEN, role: worker.role, qualification: retirementQualification }),
-                ...retirementRecorders.get(worker.role),
-                verifyStaged,
-              });
-              return await acceptCallerRetirement({ result, read, cohort: retirementCohort,
-                role: worker.role, scope: retirementScope, selectedIdentity });
-            } catch (error) {
-              const stopped = new DeliveryError("production caller retirement stopped; preserve private intent and do not retry");
-              stopped.cause = error;
-              throw stopped;
-            }
-          },
-          confirm: () => resourceTransition.confirmCallerRetired(worker.role),
-          verify: async (proof) => {
-            if (disposition.operation === "retire-pair") return readRetiredCaller(worker, index, proof);
-            await fence();
-            const active = await readActive(stagedPaths[index]);
-            validateReadback(worker, stagedConfigs[index], active,
-              expectedStagedMessages.get(worker.role));
-            return active;
-          },
-        });
-        if (disposition.operation === "observe-secret-free")
-          await writeFile(resolve(bootstrapEvidenceDirectory, `caller-observation-${worker.role}.json`),
-            JSON.stringify(handoff), { mode: 0o600, flag: "wx" });
-        retiredCallerHandoffs.set(worker.role, handoff);
-        if (handoff.kind === "retired") pendingRetiredRoles.add(worker.role);
-      }
     },
     verifyStaged: async () => {
       const annotations = [];
       for (const [index, worker] of contract.workers.entries()) {
-        const handoff = retiredCallerHandoffs.get(worker.role);
-        if (handoff?.kind === "retired") {
-          const retired = await readRetiredCaller(worker, index, handoff.retirementProof);
-          annotations.push(retired.predecessorIdentity);
-        } else annotations.push(validateReadback(
+        annotations.push(validateReadback(
           worker, stagedConfigs[index], await readActive(stagedPaths[index]),
         ));
         validateLiveControlPlane(
@@ -2469,22 +2008,7 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
     },
     deployActive: async (worker, index) => {
       failureEvidence.failedRole = `active:${worker.role}`;
-      const apiHandoff = bootstrap && index > 0
-        ? await verifyCallerActivationHandoff({
-          role: worker.role,
-          proof: retiredCallerHandoffs.get(worker.role), scope: retirementScope,
-          selectedIdentity: retirementIdentities.get(worker.role),
-          verify: async (proof) => {
-            if (proof) return readRetiredCaller(worker, index, proof);
-            const active = await readActive(stagedPaths[index]);
-            validateReadback(worker, stagedConfigs[index], active,
-              expectedStagedMessages.get(worker.role));
-            return active;
-          },
-          authorize: () => authority.authorize(),
-        })
-        : apiHandoffRoles.has(worker.role);
-      callerUploadStartedAt.set(worker.role, Date.now());
+      const apiHandoff = apiHandoffRoles.has(worker.role);
       expectedActiveMessages.set(
         worker.role,
         await deployWorker(worker, configPaths[index], sourceSha, plan, {
@@ -2506,8 +2030,6 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
         await readLiveControlPlane(worker, process.env.CLOUDFLARE_ACCOUNT_ID),
         { expectedZoneId: configs[0].vars.DIRECTORY_CACHE_ZONE_ID },
       );
-      pendingRetiredRoles.delete(worker.role);
-      await recordRetirementPeerUpload(worker, index, uploaded, "active");
     },
     verifyFinal: async (finalDecision) => {
       const finalAnnotations = [];
@@ -2591,8 +2113,7 @@ export async function runDelivery({ target = "production", sourceRoot, mode = "d
     outcome, environment: target, sourceSha: checkoutHead, deployableDigest: plan.deploy,
     executionId: failureEvidence.buildUuid,
     completedRoles: failureEvidence.completedRoles, recoveryOutcome: failureEvidence.recoveryOutcome,
-    workers: finalReadback, bootstrapEvidenceDirectory,
-    ...(bootstrap ? { bootstrapCallers: callerDispositions, callerHandoffs: Object.fromEntries(retiredCallerHandoffs) } : {}),
+    workers: finalReadback,
   });
   const result = {
     outcome,
