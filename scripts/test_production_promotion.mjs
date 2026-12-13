@@ -9,8 +9,8 @@ import test from "node:test";
 import { runPinnedPromotion } from "./production-promotion-action.mjs";
 import {
   createProductionAuthority, promotionDigest, readPromotionEvidence, sourceAuthenticationFailureRecord,
-  validatePromotionContext, validatePromotionEvidence, validatePromotionInputs,
-  validatePromotionPlan, validatePromotionPredecessor, validatePromotionSource, runPromotionDelivery,
+  validatePromotionContext, validatePromotionEvidence, validatePromotionInputs, validatePromotionTrigger,
+  validatePromotionPlan, validatePromotionPredecessor, validatePromotionSource, runPromotionDelivery, runPromotionPlan,
 } from "./production-promotion.mjs";
 
 const source = "a".repeat(40);
@@ -20,11 +20,12 @@ const digest = "d".repeat(64);
 const repository = "atrinik/metaserver-worker";
 const now = Date.parse("2026-10-11T20:00:00Z");
 const versions = ["core-version", "publisher-version", "rendezvous-version"];
+const older = "9".repeat(40);
 function fixture() {
   const inputs = { tag: "v4.31.0", source_sha: source, artifact_digest: digest,
     configuration_digest: digest, migration_digest: digest, expected_predecessor: promotionDigest(versions) };
   const environment = {
-    GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REPOSITORY: repository,
+    GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_run", GITHUB_REPOSITORY: repository,
     GITHUB_REF: "refs/heads/main", GITHUB_RUN_ATTEMPT: "1", GITHUB_RUN_ID: "1234",
     GITHUB_SHA: controller, GITHUB_WORKFLOW_SHA: controller,
     GITHUB_WORKFLOW_REF: `${repository}/.github/workflows/promote-production.yml@refs/heads/main`,
@@ -34,11 +35,14 @@ function fixture() {
     ATRINIK_PROMOTION_CONFIG_DIGEST: digest, ATRINIK_PROMOTION_MIGRATION_DIGEST: digest,
     ATRINIK_PROMOTION_PREDECESSOR: inputs.expected_predecessor,
   };
-  const event = { inputs, repository: { full_name: repository }, ref: "refs/heads/main", sender: { id: 123 } };
+  const event = { repository: { full_name: repository }, sender: { id: 123 },
+    workflow_run: { id: 777, name: "Deploy development", path: ".github/workflows/deploy-development.yml",
+      event: "workflow_run", head_branch: "main", head_sha: controller, status: "completed", conclusion: "success",
+      repository: { full_name: repository }, head_repository: { full_name: repository } } };
   const evidence = {
     repo: { full_name: repository, default_branch: "main", fork: false },
     branch: { name: "main", protected: true, commit: { sha: currentMain } },
-    run: { id: 1234, run_attempt: 1, event: "workflow_dispatch", head_branch: "main",
+    run: { id: 1234, run_attempt: 1, event: "workflow_run", head_branch: "main",
       head_sha: controller, path: ".github/workflows/promote-production.yml",
       repository: { full_name: repository }, head_repository: { full_name: repository },
       status: "in_progress", conclusion: null, actor: { id: 123, login: "operator" }, triggering_actor: { id: 123 },
@@ -50,6 +54,12 @@ function fixture() {
     checks: [{ path: ".github/workflows/check.yml", event: "push", head_branch: "main", head_sha: source,
       repository: { full_name: repository }, head_repository: { full_name: repository },
       status: "completed", conclusion: "success", updated_at: "2026-10-10T11:00:00Z" }],
+    developmentRuns: [{ id: 555, run_attempt: 1, path: ".github/workflows/deploy-development.yml", event: "workflow_run",
+      head_branch: "main", head_sha: source, repository: { full_name: repository }, head_repository: { full_name: repository },
+      status: "completed", conclusion: "success", updated_at: "2026-10-10T11:05:00Z" }],
+    developmentComparison: { status: "ahead", merge_base_commit: { sha: source } },
+    developmentJobs: [{ name: "validate", run_id: 555, head_sha: source, status: "completed", conclusion: "success" },
+      { name: "deploy", run_id: 555, head_sha: source, status: "completed", conclusion: "success" }],
     actorPermission: { permission: "admin", user: { id: 123 } },
     jobs: [{ name: "validate", run_id: 1234, run_attempt: 1, head_sha: controller,
       status: "completed", conclusion: "success" }],
@@ -58,8 +68,20 @@ function fixture() {
       deployment_branch_policy: { protected_branches: true, custom_branch_policies: false },
       protection_rules: [{ type: "required_reviewers", prevent_self_review: true, reviewers: [{ type: "User", reviewer: { id: 456 } }] }] },
   };
-  return { inputs, environment, event, evidence, now };
+  return { inputs, environment, event, evidence, now, expected: { tag: inputs.tag, sha: source } };
 }
+// Evidence as returned by readPromotionEvidence: the newest DEV run is selected.
+const read = (f) => ({ ...f.evidence, developmentRun: f.evidence.developmentRuns[0] ?? null,
+  developmentComparison: f.evidence.developmentRuns[0]?.head_sha === f.evidence.tagSha ? null : f.evidence.developmentComparison });
+// A later main commit fenced the release's own DEV run; DEV then delivered it.
+function laterDevelopment(f, comparison = { status: "ahead", merge_base_commit: { sha: source } }) {
+  const later = "e".repeat(40);
+  f.evidence.developmentRuns[0].head_sha = later;
+  for (const job of f.evidence.developmentJobs) job.head_sha = later;
+  f.evidence.developmentComparison = comparison;
+  return later;
+}
+const context = (f) => ({ environment: f.environment, event: f.event, evidence: read(f), expected: f.expected, now: f.now });
 
 function fakeFetch(f, mutate = () => {}) {
   return async (url, options) => {
@@ -71,11 +93,16 @@ function fakeFetch(f, mutate = () => {}) {
     const { evidence: e } = f;
     const routes = {
       "": e.repo, "/branches/main": e.branch, "/actions/runs/1234": e.run,
-      "/releases/tags/v4.31.0": e.release,
-      "/git/ref/tags/v4.31.0": { ref: "refs/tags/v4.31.0", object: { type: "commit", sha: e.tagSha } },
-      [`/compare/${source}...main`]: e.sourceComparison,
+      "/releases/latest": e.release,
+      [`/git/ref/tags/${e.release.tag_name}`]: { ref: `refs/tags/${e.release.tag_name}`, object: { type: "commit", sha: e.tagSha } },
+      [`/compare/${e.tagSha}...main`]: e.sourceComparison,
       [`/compare/${controller}...main`]: e.controllerComparison,
+      [`/compare/${e.tagSha}...${e.developmentRuns[0]?.head_sha}`]: e.developmentComparison,
       "/actions/workflows/check.yml/runs": { total_count: e.checks.length, workflow_runs: e.checks },
+      "/actions/workflows/deploy-development.yml/runs": { total_count: e.developmentRuns.length, workflow_runs: e.developmentRuns },
+      "/actions/runs/555/attempts/1/jobs": { total_count: e.developmentJobs.length, jobs: e.developmentJobs },
+      "/actions/runs/556/attempts/1/jobs": { total_count: (e.newerJobs ?? []).length, jobs: e.newerJobs ?? [] },
+      [`/compare/${older}...${e.tagSha}`]: e.supersedeComparison,
       "/environments/production": e.protection,
       "/actions/runs/1234/attempts/1/jobs": { total_count: e.jobs.length, jobs: e.jobs },
       "/actions/runs/1234/approvals": e.approvals,
@@ -87,23 +114,50 @@ function fakeFetch(f, mutate = () => {}) {
     return new Response(JSON.stringify(value), { status: 200 });
   };
 }
+const options = (f, extra = {}) => ({ environment: f.environment, readEvent: async () => JSON.stringify(f.event),
+  fetcher: fakeFetch(f), now: () => now, ...extra });
 
 test("selected source can lag both controller and newer main without replacement", () => {
   const f = fixture();
   assert.equal(validatePromotionContext(f.environment, f.event, source, false).source_sha, source);
-  validatePromotionEvidence(f);
+  assert.deepEqual(validatePromotionEvidence(context(f)), { tag: "v4.31.0", sha: source, created: Date.parse(f.evidence.run.created_at) });
   validatePromotionPlan(f.inputs, { deploy: digest, configDigest: digest, migrationDigest: digest });
   validatePromotionPredecessor(f.inputs, versions);
 });
 
+test("release, draft finalization and DEV completion triggers are accepted; nothing else starts a promotion", () => {
+  const f = fixture();
+  validatePromotionTrigger(f.environment, f.event);
+  for (const [path, event] of [[".github/workflows/release.yml", "push"], [".github/workflows/release.yml", "workflow_dispatch"],
+    [".github/workflows/finalize-release-draft.yml", "workflow_dispatch"]])
+    validatePromotionTrigger(f.environment, { ...f.event, workflow_run: { ...f.event.workflow_run, path, event } });
+  f.event.workflow_run = { ...f.event.workflow_run, name: "Semantic Release", path: ".github/workflows/release.yml", event: "push" };
+  for (const change of [
+    (w) => { w.event = "workflow_run"; },
+    (w) => { w.path = ".github/workflows/check.yml"; },
+    (w) => { w.path = ".github/workflows/finalize-release-draft.yml"; w.event = "push"; },
+    (w) => { w.path = ".github/workflows/deploy-development.yml"; w.event = "push"; },
+    (w) => { w.conclusion = "failure"; },
+    (w) => { w.status = "in_progress"; },
+    (w) => { w.head_branch = "4.70.x"; },
+    (w) => { w.head_repository.full_name = "attacker/metaserver-worker"; },
+    (w) => { w.id = 0; },
+  ]) {
+    const changed = structuredClone(f.event); change(changed.workflow_run);
+    assert.throws(() => validatePromotionTrigger(f.environment, changed), /successful main release or DEV/u);
+  }
+});
+
 for (const [name, modify] of [
+  ["manual dispatch", (f) => { f.environment.GITHUB_EVENT_NAME = "workflow_dispatch"; }],
   ["tag push", (f) => { f.environment.GITHUB_EVENT_NAME = "push"; }],
   ["fork", (f) => { f.environment.GITHUB_REPOSITORY = "attacker/metaserver-worker"; }],
   ["pull request", (f) => { f.environment.GITHUB_REF = "refs/pull/1/merge"; }],
   ["run replay", (f) => { f.environment.GITHUB_RUN_ATTEMPT = "2"; }],
   ["controller mismatch", (f) => { f.environment.GITHUB_WORKFLOW_SHA = source; }],
-  ["input substitution", (f) => { f.environment.ATRINIK_PROMOTION_CONFIG_DIGEST = "e".repeat(64); }],
-  ["unapproved field", (f) => { f.event.inputs.environment = "development"; }],
+  ["missing trigger", (f) => { delete f.event.workflow_run; }],
+  ["prerelease coordinates", (f) => { f.environment.ATRINIK_PROMOTION_TAG = "v4.31.0-rc.1"; }],
+  ["missing planned digest", (f) => { delete f.environment.ATRINIK_PROMOTION_CONFIG_DIGEST; }],
 ]) test(`rejects context: ${name}`, () => {
   const f = fixture(); modify(f);
   assert.throws(() => validatePromotionContext(f.environment, f.event, source, false));
@@ -119,45 +173,69 @@ for (const [name, modify] of [
   ["moved tag", (e) => { e.tagSha = controller; }],
   ["mutable release", (e) => { e.release.immutable = false; }],
   ["draft release", (e) => { e.release.draft = true; }],
+  ["prerelease", (e) => { e.release.prerelease = true; }],
+  ["newer release published", (e) => { e.release.tag_name = "v4.32.0"; }],
+  ["release after run", (e) => { e.release.published_at = "2026-10-11T19:45:00Z"; }],
   ["unvalidated source", (e) => { e.checks = []; }],
   ["PR-only validation", (e) => { e.checks[0].event = "pull_request"; }],
-  ["validation after approval", (e) => { e.checks[0].updated_at = "2026-10-11T19:45:00Z"; }],
+  ["validation after run", (e) => { e.checks[0].updated_at = "2026-10-11T19:45:00Z"; }],
+  ["no DEV delivery", (e) => { e.developmentRuns = []; }],
+  ["DEV delivery of an unrelated commit", (e) => { e.developmentRuns[0].head_sha = controller; }],
+  ["newest DEV delivery predates the release", (e) => { e.developmentRuns[0].head_sha = currentMain;
+    for (const job of e.developmentJobs) job.head_sha = currentMain;
+    e.developmentComparison = { status: "behind", merge_base_commit: { sha: currentMain } }; }],
+  ["newest DEV delivery diverged", (e) => { e.developmentRuns[0].head_sha = currentMain;
+    for (const job of e.developmentJobs) job.head_sha = currentMain;
+    e.developmentComparison = { status: "diverged", merge_base_commit: { sha: controller } }; }],
+  ["DEV job of another commit", (e) => { e.developmentJobs[1].head_sha = controller; }],
+  ["DEV delivery after run", (e) => { e.developmentRuns[0].updated_at = "2026-10-11T19:45:00Z"; }],
+  ["DEV deploy job skipped", (e) => { e.developmentJobs[1].conclusion = "skipped"; }],
+  ["DEV deploy job missing", (e) => { e.developmentJobs.pop(); }],
+  ["DEV deploy job duplicated", (e) => { e.developmentJobs.push(structuredClone(e.developmentJobs[1])); }],
   ["source outside protected history", (e) => { e.sourceComparison.status = "diverged"; }],
   ["unprotected branch", (e) => { e.branch.protected = false; }],
   ["cancelled run", (e) => { e.run.status = "completed"; e.run.conclusion = "cancelled"; }],
   ["API run replay", (e) => { e.run.run_attempt = 2; }],
   ["wrong run", (e) => { e.run.id = 5678; }],
+  ["manual run", (e) => { e.run.event = "workflow_dispatch"; }],
   ["different workflow", (e) => { e.run.path = ".github/workflows/release.yml"; }],
-  ["stale queued dispatch", (e) => { e.run.created_at = "2026-10-11T18:00:00Z"; }],
-  ["future dispatch", (e) => { e.run.created_at = "2026-10-11T21:00:00Z"; }],
+  ["stale queued run", (e) => { e.run.created_at = "2026-10-11T18:00:00Z"; }],
+  ["future run", (e) => { e.run.created_at = "2026-10-11T21:00:00Z"; }],
   ["environment confusion", (e) => { e.protection.name = "development"; }],
   ["unprotected environment branches", (e) => { e.protection.deployment_branch_policy.protected_branches = false; }],
-  ["admin bypass without approval", (e) => { e.approvals = []; }],
+  ["configured reviewer without approval", (e) => { e.approvals = []; }],
   ["wrong environment approval", (e) => { e.approvals[0].environments[0].id = 998; }],
-  ["self-approved dispatch", (e) => { e.approvals[0].user.id = 123; }],
+  ["self-approved run", (e) => { e.approvals[0].user.id = 123; }],
   ["rejected environment", (e) => { e.approvals[0].state = "rejected"; }],
   ["replayed validation", (e) => { e.jobs[0].run_attempt = 2; }],
   ["failed selected validation", (e) => { e.jobs[0].conclusion = "failure"; }],
   ["missing selected validation", (e) => { e.jobs = []; }],
-  ["read-only operator", (e) => { e.actorPermission.permission = "read"; }],
+  ["read-only triggering actor", (e) => { e.actorPermission.permission = "read"; }],
 ]) test(`rejects live authority: ${name}`, () => {
   const f = fixture(); modify(f.evidence);
-  assert.throws(() => validatePromotionEvidence(f));
+  assert.throws(() => validatePromotionEvidence(context(f)));
 });
 
+test("a later main commit's DEV delivery accepts a release whose own DEV run was fenced", async () => {
+  const f = fixture(); laterDevelopment(f);
+  validatePromotionEvidence(context(f));
+  for (const name of Object.keys(f.environment).filter((key) => key.startsWith("ATRINIK_"))) delete f.environment[name];
+  f.evidence.jobs[0].status = "in_progress"; f.evidence.jobs[0].conclusion = null;
+  assert.deepEqual(await validatePromotionSource(options(f)), { eligible: true, tag: "v4.31.0", sourceSha: source });
+});
 
-test("solo operator manual approval needs no invented second-person gate", () => {
+test("the reviewed merge is approval: no environment reviewer is required, a configured one is honored", () => {
   const f = fixture();
-  f.evidence.protection.protection_rules = [];
+  f.evidence.protection.protection_rules = [{ type: "branch_policy" }];
   f.evidence.approvals = [];
-  validatePromotionEvidence(f);
+  validatePromotionEvidence(context(f));
   f.evidence.protection.protection_rules = [{ type: "required_reviewers", prevent_self_review: false,
     reviewers: [{ type: "User", reviewer: { id: 123 } }] }];
   f.evidence.approvals = [{ state: "approved", user: { id: 123 }, environments: [{ id: 999, name: "production" }] }];
-  validatePromotionEvidence(f);
+  validatePromotionEvidence(context(f));
 });
 
-test("each artifact dimension and the queued predecessor are independently fenced", () => {
+test("each artifact dimension and the planned predecessor are independently fenced", () => {
   const f = fixture();
   for (const key of ["deploy", "configDigest", "migrationDigest"]) {
     const plan = { deploy: digest, configDigest: digest, migrationDigest: digest };
@@ -170,25 +248,34 @@ test("each artifact dimension and the queued predecessor are independently fence
 
 test("fresh authority is fetched on every fence; moved tag prevents the next mutation", async () => {
   const f = fixture();
-  const authority = await createProductionAuthority({ environment: f.environment, checkoutHead: source, dirty: false,
-    readEvent: async () => JSON.stringify(f.event), fetcher: fakeFetch(f), now: () => now });
+  const authority = await createProductionAuthority(options(f, { checkoutHead: source, dirty: false }));
   assert.equal(authority.sourceSha, source);
   assert.equal(authority.executionId, "1234");
   await authority.fence();
   f.evidence.tagSha = controller;
-  await assert.rejects(authority.fence(), /tag/);
+  await assert.rejects(authority.fence(), /provenance|changed after selection/);
 });
 
-test("dispatch expiry stops initial and subsequent authority handoff", async () => {
+test("a newer release published mid-run stops the older run before its next mutation", async () => {
+  const f = fixture();
+  const authority = await createProductionAuthority(options(f, { checkoutHead: source, dirty: false }));
+  f.evidence.release = { ...f.evidence.release, id: 8, tag_name: "v4.32.0" };
+  f.evidence.tagSha = controller;
+  f.evidence.sourceComparison.merge_base_commit.sha = controller;
+  let mutations = 0;
+  await assert.rejects(async () => { await authority.fence(); mutations += 1; }, /changed after selection/);
+  assert.equal(mutations, 0);
+});
+
+test("run expiry stops initial and subsequent authority handoff", async () => {
   const f = fixture();
   const created = Date.parse(f.evidence.run.created_at);
   let clock = created + 60 * 60 * 1000 + 1000;
-  const options = { environment: f.environment, checkoutHead: source, dirty: false,
-    readEvent: async () => JSON.stringify(f.event), fetcher: fakeFetch(f), now: () => clock };
-  await assert.rejects(createProductionAuthority(options), /freshness/);
+  const base = options(f, { checkoutHead: source, dirty: false, now: () => clock });
+  await assert.rejects(createProductionAuthority(base), /freshness/);
 
   clock = created + 60 * 60 * 1000 - 1000;
-  const authority = await createProductionAuthority(options);
+  const authority = await createProductionAuthority(base);
   clock += 2000;
   let mutations = 0;
   await assert.rejects(async () => { await authority.fence(); mutations += 1; }, /freshness/);
@@ -198,16 +285,19 @@ test("dispatch expiry stops initial and subsequent authority handoff", async () 
 for (const [name, change] of [
   ["tag moved", (f) => { f.evidence.tagSha = controller; }],
   ["run cancelled", (f) => { f.evidence.run.status = "completed"; f.evidence.run.conclusion = "cancelled"; }],
-  ["operator permission revoked", (f) => { f.evidence.actorPermission.permission = "read"; }],
+  ["actor permission revoked", (f) => { f.evidence.actorPermission.permission = "read"; }],
+  ["DEV evidence lost", (f) => { f.evidence.developmentRuns = []; }],
 ]) test(`refreshes GitHub authority before each mutation: ${name}`, async () => {
   const f = fixture();
-  const options = { environment: f.environment, checkoutHead: source, dirty: false,
-    readEvent: async () => JSON.stringify(f.event), fetcher: fakeFetch(f), now: () => now };
-  const authority = await createProductionAuthority(options);
-  change(f);
-  let mutations = 0;
-  await assert.rejects(async () => { await authority.fence(); mutations += 1; });
-  assert.equal(mutations, 0);
+  for (const method of ["fence", "authorize"]) {
+    const authority = await createProductionAuthority(options(f, { checkoutHead: source, dirty: false }));
+    const saved = structuredClone(f.evidence);
+    change(f);
+    let mutations = 0;
+    await assert.rejects(async () => { await authority[method](); mutations += 1; });
+    assert.equal(mutations, 0);
+    f.evidence = saved;
+  }
 });
 
 test("annotated tags are peeled with a bounded exact commit check", async () => {
@@ -215,30 +305,37 @@ test("annotated tags are peeled with a bounded exact commit check", async () => 
     { ...value, object: { type: "tag", sha: controller } } : value);
   const fetcher = async (url, options) => url.endsWith(`/git/tags/${controller}`) ?
     new Response(JSON.stringify({ object: { type: "commit", sha: source } })) : base(url, options);
-  const evidence = await readPromotionEvidence(f.environment, f.inputs, fetcher);
+  const evidence = await readPromotionEvidence(f.environment, fetcher);
   assert.equal(evidence.tagSha, source);
-  await assert.rejects(readPromotionEvidence(f.environment, f.inputs, async (url, options) =>
+  assert.equal(evidence.developmentRun.id, 555);
+  await assert.rejects(readPromotionEvidence(f.environment, async (url, options) =>
     url.endsWith(`/git/tags/${controller}`) ? new Response(JSON.stringify({ object: { type: "tag", sha: controller } })) :
       base(url, options)), /resolve/);
 });
 
 test("API errors do not reflect credential contents; oversized/incomplete responses fail", async () => {
   const f = fixture();
-  await assert.rejects(readPromotionEvidence(f.environment, f.inputs, async () => {
+  await assert.rejects(readPromotionEvidence(f.environment, async () => {
     throw new Error(f.environment.GITHUB_TOKEN);
   }), (error) => !error.message.includes(f.environment.GITHUB_TOKEN));
-  await assert.rejects(readPromotionEvidence(f.environment, f.inputs, async () => new Response("x".repeat(2_000_001))));
-  await assert.rejects(readPromotionEvidence(f.environment, f.inputs, fakeFetch(f, (path, value) =>
+  await assert.rejects(readPromotionEvidence(f.environment, async () => new Response("x".repeat(2_000_001))));
+  await assert.rejects(readPromotionEvidence(f.environment, fakeFetch(f, (path, value) =>
     path === "/actions/workflows/check.yml/runs" ? { ...value, total_count: 101 } : value)), /incomplete/);
 });
 
+test("a prerelease or malformed latest release is never selected", async () => {
+  for (const tag of ["v4.31.0-rc.1", "4.31.0", "v4.31", "$(false)"]) {
+    const f = fixture(); f.evidence.release.tag_name = tag;
+    await assert.rejects(readPromotionEvidence(f.environment, fakeFetch(f)), /stable/);
+  }
+});
 
 for (const [name, rules] of [["missing", undefined], ["null", null], ["object", {}],
   ["null entry", [null]], ["array entry", [[]]], ["missing type", [{}]],
   ["unknown type", [{ type: "unknown" }]], ["duplicate rule", [{ type: "branch_policy" }, { type: "branch_policy" }]]])
   test(`rejects incomplete environment protection rules: ${name}`, () => {
     const f = fixture(); f.evidence.protection.protection_rules = rules;
-    assert.throws(() => validatePromotionEvidence(f));
+    assert.throws(() => validatePromotionEvidence(context(f)));
   });
 
 for (const [name, modify] of [
@@ -251,42 +348,161 @@ for (const [name, modify] of [
 ]) test(`rejects malformed configured reviewer policy: ${name}`, () => {
   const f = fixture(); modify(f.evidence.protection.protection_rules[0]);
   f.evidence.approvals[0].user.id = f.event.sender.id;
-  assert.throws(() => validatePromotionEvidence(f));
+  assert.throws(() => validatePromotionEvidence(context(f)));
 });
 
-for (const path of ["/actions/workflows/check.yml/runs", "/actions/runs/1234/attempts/1/jobs"])
+test("DEV evidence is bounded and ignores deliveries that finish after this run was created", async () => {
+  for (const change of [(value) => ({ ...value, workflow_runs: Array(21).fill(value.workflow_runs[0]), total_count: 21 }),
+    (value) => ({ ...value, total_count: 0 }), (value) => ({ ...value, workflow_runs: undefined })]) {
+    const f = fixture();
+    await assert.rejects(readPromotionEvidence(f.environment, fakeFetch(f, (path, value) =>
+      path === "/actions/workflows/deploy-development.yml/runs" ? change(value) : value)), /incomplete/);
+  }
+  // A newer DEV delivery of another commit completes mid-run: evidence is unchanged.
+  const f = fixture();
+  f.evidence.developmentRuns.unshift({ ...structuredClone(f.evidence.developmentRuns[0]), id: 556,
+    head_sha: "e".repeat(40), updated_at: "2026-10-11T19:40:00Z" });
+  f.evidence.newerJobs = [{ name: "deploy", run_id: 556, head_sha: "e".repeat(40), status: "completed", conclusion: "success" }];
+  const evidence = await readPromotionEvidence(f.environment, fakeFetch(f));
+  assert.equal(evidence.developmentRun.id, 555);
+  validatePromotionEvidence({ ...context(f), evidence });
+});
+
+test("a newer DEV run whose deploy job did not succeed does not hide an older accepting delivery", async () => {
+  const f = fixture();
+  f.evidence.developmentRuns.unshift({ ...structuredClone(f.evidence.developmentRuns[0]), id: 556 });
+  f.evidence.newerJobs = [{ name: "deploy", run_id: 556, head_sha: source, status: "completed", conclusion: "skipped" }];
+  const evidence = await readPromotionEvidence(f.environment, fakeFetch(f));
+  assert.equal(evidence.developmentRun.id, 555);
+  // A rerun is never DEV evidence.
+  const rerun = fixture(); rerun.evidence.developmentRuns[0].run_attempt = 2;
+  assert.equal((await readPromotionEvidence(rerun.environment, fakeFetch(rerun))).developmentRun, null);
+});
+
+for (const path of ["/actions/workflows/check.yml/runs",
+  "/actions/runs/555/attempts/1/jobs", "/actions/runs/1234/attempts/1/jobs"])
   for (const [name, count] of [["missing", undefined], ["null", null], ["negative", -1],
     ["negative zero", -0], ["string", "1"], ["fractional", 1.5], ["unsafe", Number.MAX_SAFE_INTEGER + 1],
-    ["underreported", 0], ["overreported", 2], ["truncated", 101]])
+    ["underreported", 0], ["overreported", 3], ["truncated", 101]])
     test(`rejects malformed or incomplete inventory ${path}: ${name}`, async () => {
       const f = fixture();
-      // JSON.stringify canonicalizes -0 to 0, which still contradicts the one returned row.
-      await assert.rejects(readPromotionEvidence(f.environment, f.inputs,
+      // JSON.stringify canonicalizes -0 to 0, which still contradicts the returned rows.
+      await assert.rejects(readPromotionEvidence(f.environment,
         fakeFetch(f, (actualPath, value) => actualPath === path ? { ...value, total_count: count } : value)), /incomplete/);
     });
 
-test("source preflight authenticates immutable source before selected checkout or execution", async () => {
+test("selection reports the latest ready release before selected checkout or execution", async () => {
   const f = fixture();
-  // The selected source has not been checked out or executed; its validation
-  // job is currently in progress. No deployment secret is required here.
-  delete f.environment.ATRINIK_DELIVERY_SOURCE_ROOT;
+  // Nothing is selected yet; the validation job is in progress and no deployment
+  // secret or planned coordinate is present.
+  for (const name of Object.keys(f.environment).filter((key) => key.startsWith("ATRINIK_"))) delete f.environment[name];
   f.evidence.jobs[0].status = "in_progress";
   f.evidence.jobs[0].conclusion = null;
   f.evidence.approvals = [];
-  assert.equal(await validatePromotionSource({ environment: f.environment,
-    readEvent: async () => JSON.stringify(f.event), fetcher: fakeFetch(f), now: () => now }), source);
+  assert.deepEqual(await validatePromotionSource(options(f)), { eligible: true, tag: "v4.31.0", sourceSha: source });
 });
 
 for (const [name, modify] of [
-  ["arbitrary PR revision", (f) => { f.evidence.sourceComparison.status = "diverged"; }],
-  ["mutable release", (f) => { f.evidence.release.immutable = false; }],
-  ["missing source validation", (f) => { f.evidence.checks = []; }],
-  ["tag and input mismatch", (f) => { f.evidence.tagSha = controller; }],
-  ["unauthorized operator", (f) => { f.evidence.actorPermission.permission = "read"; }],
-]) test(`source preflight denies untrusted dispatch before npm execution: ${name}`, async () => {
+  ["Check still running", (f) => { f.evidence.checks = []; }],
+  ["DEV still running", (f) => { f.evidence.developmentRuns = []; }],
+  ["DEV deploy job not finished", (f) => { f.evidence.developmentJobs[1].status = "in_progress"; f.evidence.developmentJobs[1].conclusion = null; }],
+]) test(`selection waits for a later trigger when ${name}`, async () => {
   const f = fixture(); modify(f);
-  await assert.rejects(validatePromotionSource({ environment: f.environment,
-    readEvent: async () => JSON.stringify(f.event), fetcher: fakeFetch(f), now: () => now }));
+  delete f.environment.ATRINIK_PROMOTION_TAG; delete f.environment.ATRINIK_PROMOTION_SHA;
+  assert.deepEqual(await validatePromotionSource(options(f)), { eligible: false, tag: "v4.31.0", sourceSha: source });
+  // Once selected, the same gap is a failure rather than a skip.
+  const selected = fixture(); modify(selected);
+  await assert.rejects(validatePromotionSource(options(selected)), /Check or DEV/);
+});
+
+for (const [name, modify] of [
+  ["arbitrary revision", (f) => { f.evidence.sourceComparison.status = "diverged"; }],
+  ["mutable release", (f) => { f.evidence.release.immutable = false; }],
+  ["tag and selection mismatch", (f) => { f.evidence.tagSha = controller; f.evidence.sourceComparison.merge_base_commit.sha = controller; }],
+  ["unauthorized actor", (f) => { f.evidence.actorPermission.permission = "read"; }],
+  ["invalid selected coordinates", (f) => { f.environment.ATRINIK_PROMOTION_SHA = "SECRET"; }],
+]) test(`source preflight denies untrusted release before npm execution: ${name}`, async () => {
+  const f = fixture(); modify(f);
+  await assert.rejects(validatePromotionSource(options(f)));
+});
+
+function planEngine(result, calls = []) {
+  return async () => ({
+    runDelivery: async (value) => { calls.push(value); return result; },
+    currentDeliveryFailureRecord: () => ({ outcome: "production-delivery-stopped", reason: "fixture" }),
+  });
+}
+const plannedResult = () => ({ outcome: "planned", sourceSha: source, deployableDigest: "1".repeat(64),
+  configDigest: "2".repeat(64), migrationDigest: "3".repeat(64), predecessorVersions: [...versions],
+  liveSources: [controller, controller, null] });
+function liveFetch(f, comparison = { status: "ahead", merge_base_commit: { sha: controller } }) {
+  const base = fakeFetch(f);
+  return async (url, request) => new URL(url).pathname.endsWith(`/compare/${controller}...${source}`) ?
+    new Response(JSON.stringify(comparison)) : base(url, request);
+}
+
+test("a newer descendant latest release cleanly supersedes the selection before any credentialed step", async () => {
+  const f = fixture();
+  f.environment.ATRINIK_PROMOTION_TAG = "v4.30.0"; f.environment.ATRINIK_PROMOTION_SHA = older;
+  f.evidence.supersedeComparison = { status: "ahead", merge_base_commit: { sha: older } };
+  assert.deepEqual(await validatePromotionSource(options(f)),
+    { eligible: false, superseded: true, tag: "v4.30.0", sourceSha: older });
+  // Planning and every authority fence still fail closed on the same change.
+  f.environment.GITHUB_OUTPUT = "/provider/output";
+  await assert.rejects(runPromotionPlan(options(f, { loadDelivery: async () => assert.fail("no engine") })), /exact selected release/);
+  await assert.rejects(createProductionAuthority(options(f, { checkoutHead: older, dirty: false })), /changed after selection/);
+});
+
+for (const [name, comparison] of [["older", { status: "behind", merge_base_commit: { sha: source } }],
+  ["diverged", { status: "diverged", merge_base_commit: { sha: currentMain } }]])
+  test(`a latest release that is ${name} than the selection fails instead of superseding`, async () => {
+    const f = fixture();
+    f.environment.ATRINIK_PROMOTION_TAG = "v4.32.0"; f.environment.ATRINIK_PROMOTION_SHA = older;
+    f.evidence.supersedeComparison = comparison;
+    await assert.rejects(validatePromotionSource(options(f)), /changed after selection/);
+  });
+
+test("plan emits exactly the four planned digests and never the private version IDs", async () => {
+  const f = fixture(); const calls = []; let written = "";
+  f.environment.GITHUB_OUTPUT = "/provider/output";
+  const outputs = await runPromotionPlan(options(f, { fetcher: liveFetch(f), loadDelivery: planEngine(plannedResult(), calls),
+    writeOutput: async (text) => { written += text; } }));
+  assert.deepEqual(calls, [{ target: "production", sourceRoot: "/selected", mode: "plan" }]);
+  assert.deepEqual(outputs, { artifact_digest: "1".repeat(64), configuration_digest: "2".repeat(64),
+    migration_digest: "3".repeat(64), expected_predecessor: promotionDigest(versions) });
+  assert.equal(written, Object.entries(outputs).map(([key, value]) => `${key}=${value}\n`).join(""));
+  for (const version of versions) assert(!written.includes(version));
+  validatePromotionInputs({ tag: f.inputs.tag, source_sha: source, ...outputs });
+});
+
+for (const [name, comparison] of [["newer live source", { status: "behind", merge_base_commit: { sha: source } }],
+  ["diverged live source", { status: "diverged", merge_base_commit: { sha: currentMain } }]])
+  test(`plan refuses to overwrite a ${name}`, async () => {
+    const f = fixture(); let written = false;
+    f.environment.GITHUB_OUTPUT = "/provider/output";
+    await assert.rejects(runPromotionPlan(options(f, { fetcher: liveFetch(f, comparison),
+      loadDelivery: planEngine(plannedResult()), writeOutput: async () => { written = true; } })), /not an ancestor/);
+    assert.equal(written, false);
+  });
+
+for (const [name, change] of [
+  ["different source", (r) => { r.sourceSha = controller; }],
+  ["missing digest", (r) => { delete r.configDigest; }],
+  ["missing predecessor", (r) => { r.predecessorVersions.pop(); }],
+  ["malformed live source", (r) => { r.liveSources[0] = "SECRET"; }],
+  ["no-op outcome", (r) => { r.outcome = "dry-run"; }],
+]) test(`plan rejects an incomplete engine result: ${name}`, async () => {
+  const f = fixture(); const result = plannedResult(); change(result);
+  f.environment.GITHUB_OUTPUT = "/provider/output";
+  await assert.rejects(runPromotionPlan(options(f, { fetcher: liveFetch(f), loadDelivery: planEngine(result),
+    writeOutput: async () => assert.fail("no output") })));
+});
+
+test("plan requires the exact still-ready selection before loading the engine", async () => {
+  const f = fixture(); f.environment.GITHUB_OUTPUT = "/provider/output"; f.evidence.developmentRuns = [];
+  let loaded = false;
+  await assert.rejects(runPromotionPlan(options(f, { loadDelivery: async () => { loaded = true; } })));
+  assert.equal(loaded, false);
 });
 
 test("promotion wrapper preserves bounded engine failure and recovery evidence", async () => {
@@ -327,30 +543,37 @@ test("dry run is credential-free and cannot invoke deployment or network", () =>
   assert.throws(() => validatePromotionInputs({ ...f.inputs, tag: "$(false)" }));
 });
 
-test("workflow has a single manual serialized writer and credentials only in execution step", async () => {
+test("workflow is one automatic serialized writer with credentials only in plan and execution steps", async () => {
   const workflow = await readFile(new URL("../.github/workflows/promote-production.yml", import.meta.url), "utf8");
-  assert.match(workflow, /workflow_dispatch:/);
-  assert.doesNotMatch(workflow, /^  (?:push|release|pull_request|workflow_call):/mu);
+  assert.match(workflow, /^on:\n  workflow_run:\n    workflows: \[Semantic Release, Finalize verified release draft, Deploy development\]\n    types: \[completed\]\n    branches: \[main\]\n/mu);
+  assert.doesNotMatch(workflow, /^  (?:push|release|pull_request|workflow_call|workflow_dispatch|schedule):/mu);
+  assert.doesNotMatch(workflow, /inputs\./u);
   assert.match(workflow, /group: metaserver-production-promotion\n  cancel-in-progress: false/u);
   assert.match(workflow, /environment: production/u);
   const [validation, promotion] = workflow.split("  promote:");
   assert.doesNotMatch(validation, /secrets\.|CLOUDFLARE_API_TOKEN/u);
-  const [preparation, execution] = promotion.split("      - name: Verify authority and promote");
+  assert.match(promotion, /needs\.validate\.outputs\.eligible == 'true'/u);
+  const [preparation, credentialed] = promotion.split("      - name: Plan promotion");
   assert.doesNotMatch(preparation, /secrets\./u);
+  const [plan, execution] = credentialed.split("      - name: Verify authority and promote");
+  assert.match(plan, /run: node controller\/scripts\/production-promotion\.mjs --plan/u);
+  assert.doesNotMatch(plan, /RESOURCE_READ_TOKEN|uses:/u);
+  for (const [name, output] of [["ARTIFACT_DIGEST", "artifact_digest"], ["CONFIG_DIGEST", "configuration_digest"],
+    ["MIGRATION_DIGEST", "migration_digest"], ["PREDECESSOR", "expected_predecessor"]])
+    assert.match(execution, new RegExp(`ATRINIK_PROMOTION_${name}: \\$\\{\\{ steps\\.plan\\.outputs\\.${output} \\}\\}`, "u"));
   assert.match(execution, /ATRINIK_DELIVERY_RESOURCE_POLICY: \$\{\{ secrets\.ATRINIK_DELIVERY_RESOURCE_POLICY \}\}/u);
   assert.match(execution, /ATRINIK_DELIVERY_RESOURCE_READ_TOKEN: \$\{\{ secrets\.ATRINIK_DELIVERY_RESOURCE_READ_TOKEN \}\}/u);
   assert.match(execution, /uses: \.\/controller\/\.github\/actions\/promote-production/u);
-  assert.match(execution, /ATRINIK_PRODUCTION_RECOVERY_PUBLIC_KEY: \$\{\{ vars\.ATRINIK_PRODUCTION_RECOVERY_PUBLIC_KEY \}\}/u);
+  assert.doesNotMatch(workflow, /RECOVERY_PUBLIC_KEY/u);
   const action = await readFile(new URL("../.github/actions/promote-production/action.yml", import.meta.url), "utf8");
   assert.match(action, /using: node24/u);
   assert.match(action, /main: \.\.\/\.\.\/\.\.\/scripts\/production-promotion-action\.mjs/u);
   const entry = await readFile(new URL("./production-promotion-action.mjs", import.meta.url), "utf8");
   assert.match(entry, /process\.exitCode = await runPinnedPromotion\(\)/u);
   assert.doesNotMatch(entry, /import\s.*(?:production-promotion|production-delivery)\.mjs/u);
-  assert.doesNotMatch(execution, /npm (?:ci|run check)/u);
+  assert.doesNotMatch(credentialed, /npm (?:ci|run check)/u);
   assert.match(promotion, /path: controller/u);
   assert.match(promotion, /path: selected/u);
-  assert.doesNotMatch(workflow, /ref: \$\{\{ inputs\.source_sha \}\}/u);
   for (const job of [validation, promotion]) {
     assert.match(job, /package-manager-cache: false/u);
     assert.match(job, /ref: \$\{\{ steps\.source\.outputs\.source_sha \}\}/u);
@@ -358,10 +581,10 @@ test("workflow has a single manual serialized writer and credentials only in exe
     assert(preflight >= 0 && preflight < job.indexOf("path: selected"));
     assert(preflight < job.indexOf("run: npm install"));
   }
+  // Every selected-source step of the validation job is gated on eligibility.
+  for (const step of validation.split("      - name: ").slice(3))
+    assert.match(step, /if: steps\.source\.outputs\.eligible == 'true'/u, step);
   assert.doesNotMatch(promotion, /contents: write|id-token: write/u);
-  // Validation runs the selected release under its own pinned Node, after the
-  // controller preflight; the credentialed promotion keeps the controller's Node.
-  // The pinned npm must install into that Node, so its setup precedes npm.
   const selectedNode = validation.indexOf("node-version-file: selected/.nvmrc");
   assert(selectedNode > validation.indexOf("path: selected"));
   assert(selectedNode < validation.indexOf("run: npm install"));
@@ -492,27 +715,13 @@ test("a mismatched action-host version still selects and probes the actual pinne
   assert(launched);
 });
 
-test("retirement handoff refreshes full source authority", async () => {
-  for (const change of [
-    f => { f.evidence.tagSha = controller; },
-    f => { f.evidence.run.status = "completed"; f.evidence.run.conclusion = "cancelled"; },
-    f => { f.evidence.actorPermission.permission = "read"; },
-  ]) {
-    const f = fixture();
-    const authority = await createProductionAuthority({ environment: f.environment, checkoutHead: source, dirty: false,
-      readEvent: async () => JSON.stringify(f.event), fetcher: fakeFetch(f), now: () => now });
-    await authority.authorize();
-    change(f); let writes = 0;
-    await assert.rejects(async () => { await authority.authorize(); writes++; });
-    assert.equal(writes, 0);
-  }
-});
-
 const diagnosticEndpoints = [
   ["repository", ""], ["main", "/branches/main"], ["run", "/actions/runs/1234"],
-  ["release", "/releases/tags/v4.31.0"], ["tag", "/git/ref/tags/v4.31.0"],
+  ["latest-release", "/releases/latest"], ["tag", "/git/ref/tags/v4.31.0"],
   ["source-ancestry", `/compare/${source}...main`], ["controller-ancestry", `/compare/${controller}...main`],
   ["source-checks", "/actions/workflows/check.yml/runs"], ["environment", "/environments/production"],
+  ["development-runs", "/actions/workflows/deploy-development.yml/runs"],
+  ["development-jobs", "/actions/runs/555/attempts/1/jobs"],
   ["jobs", "/actions/runs/1234/attempts/1/jobs"], ["approvals", "/actions/runs/1234/approvals"],
   ["operator-permission", "/collaborators/operator/permission"], ["tag-object", `/git/tags/${controller}`],
 ];
@@ -604,13 +813,13 @@ test("concurrent source reads retain their own failure attribution", async () =>
 });
 
 for (const [predicate, stage, mutate] of [
-  ["input-fields", "dispatch", f => { f.event.inputs.extra = "SECRET"; }],
-  ["input-coordinates", "dispatch", f => { f.event.inputs.tag = "SECRET"; }],
-  ["dispatch-context", "dispatch", f => { f.environment.GITHUB_RUN_ATTEMPT = "2"; }],
-  ["dispatch-inputs", "dispatch", f => { f.environment.ATRINIK_PROMOTION_TAG = "SECRET"; }],
-  ["dispatch-identity", "source-provenance", f => { f.evidence.actorPermission.permission = "read"; }],
+  ["input-coordinates", "trigger", f => { f.environment.ATRINIK_PROMOTION_TAG = "SECRET"; }],
+  ["trigger-context", "trigger", f => { f.environment.GITHUB_RUN_ATTEMPT = "2"; }],
+  ["trigger-run", "trigger", f => { f.event.workflow_run.conclusion = "failure"; }],
+  ["run-identity", "source-provenance", f => { f.evidence.actorPermission.permission = "read"; }],
   ["release-provenance", "source-provenance", f => { f.evidence.release.immutable = false; }],
   ["source-check", "source-provenance", f => { f.evidence.checks = []; }],
+  ["development-acceptance", "source-provenance", f => { f.evidence.developmentRuns = []; }],
   ["operator-identity", "evidence-read", f => { f.evidence.run.actor.login = "SECRET invalid"; }],
 ]) test(`source predicate diagnostic: ${predicate}`, async () => {
   const f = fixture(); mutate(f);
@@ -638,7 +847,7 @@ test("rejected source CLI writes no selected output and never loads the Cloudfla
   await writeFile(eventPath, JSON.stringify(f.event));
   await writeFile(outputPath, "existing-output\n");
   // This isolated copy cannot import any delivery/provider module. An invalid
-  // dispatch must stop before even a GitHub read, and must preserve step output.
+  // trigger must stop before even a GitHub read, and must preserve step output.
   const entry = join(root, "production-promotion.mjs");
   await copyFile(new URL("./production-promotion.mjs", import.meta.url), entry);
   const result = spawnSync(process.execPath, [entry, "--validate-source"], { encoding: "utf8",
@@ -646,7 +855,7 @@ test("rejected source CLI writes no selected output and never loads the Cloudfla
   assert.equal(result.status, 1);
   assert.equal(result.stdout, "");
   assert.deepEqual(JSON.parse(result.stderr), { ...genericPromotionFailure,
-    sourceAuthentication: { stage: "dispatch", category: "predicate", predicate: "dispatch-context" } });
+    sourceAuthentication: { stage: "trigger", category: "predicate", predicate: "trigger-context" } });
   assert.equal(await readFile(outputPath, "utf8"), "existing-output\n");
   const missingOutput = spawnSync(process.execPath, [entry, "--validate-source"], { encoding: "utf8", env: {} });
   assert.equal(missingOutput.status, 1);

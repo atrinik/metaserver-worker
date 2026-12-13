@@ -1,8 +1,9 @@
 # DEV and PROD delivery policy
 
 Reviewed `main` pushes deploy automatically to persistent DEV through
-GitHub Actions in `deploy-development.yml`. PROD accepts only a separately
-owner-approved immutable release tag/SHA through the manual `promote-production.yml` GitHub Actions workflow.
+GitHub Actions in `deploy-development.yml`. Every published stable
+release promotes itself to PROD through `promote-production.yml`, after DEV
+has accepted the same commit.
 This document specifies source policy and acceptance gates; it does not assert
 that provider settings, migrations, deployments or environment protections have
 been applied.
@@ -18,7 +19,7 @@ been applied.
 | Game static origin | `https://game.dev.meta.atrinik.org` | reviewed protected PROD origin |
 | Publisher origin | `https://publish.dev.meta.atrinik.org` | reviewed protected PROD origin |
 | Rendezvous origin | `https://rendezvous.dev.meta.atrinik.org` | reviewed protected PROD origin |
-| Routine authority | exact current-main GitHub Actions run | approved exact-tag workflow dispatch |
+| Routine authority | exact current-main GitHub Actions run | latest immutable release, planned and fenced in GitHub Actions |
 | State lifetime | persistent; never reset to validate code | persistent; forward-only migration history |
 
 These DEV names identify the existing cohort, not permission to create a
@@ -48,8 +49,8 @@ cohort with exact binding purposes/resource IDs, stable origins/routes,
 configuration and secret **names**. A review cohort is included only when live
 resources exist.
 Keep the policy outside public artifacts and logs. The inventory-policy digest
-is included in the deployable digest approved for promotion; a changed policy
-requires recalculation and owner review of the exact coordinates.
+is included in the deployable digest planned for promotion; a changed policy
+changes that digest, and the next run's plan recalculates it.
 
 The separate read token needs effective GET-only permissions across the
 inventoried cohorts' settings and routes, without deployment or cleanup
@@ -68,30 +69,11 @@ never expose values to compare them. This fence grants no migrations, resource
 creation, secret rotation, deletion or extra promotion approval mechanism.
 
 After live control-plane, annotation, migration and expected-predecessor checks,
-only Workers whose observed `last_deployed_from` is exactly `api` use the API
-handoff without Wrangler `--strict`. API-created versions may retain valid
-delivery annotations. The annotated predecessor exception is limited to callers
-in the explicitly approved one-use bootstrap, after the exact predecessor and
-configuration checks; annotations must match the caller role. Annotated core
-and non-bootstrap predecessors retain strict deployment arguments. Existing
-unannotated API handoffs remain unchanged. Other provenance, including Wrangler
-and dashboard deployments, retains `--strict`. The handoff grants no retry or
-bypass of the existing source, resource and predecessor fences.
-During the one-use bootstrap, successful caller secret retirement may create a
-new API-provenance version. Admit that caller's subsequent activation to the same
-handoff only after retirement completes, the resource transition is confirmed,
-and the fresh fence and exact staged readback pass. Both service-environment and
-version-resource provenance in the verified retirement snapshot must be exactly
-`api`. The fresh staged readback must identify exactly the verified retirement
-snapshot's active version UUID; a replacement with identical configuration or
-annotations cannot inherit that provenance. Retain that immutable per-caller
-proof and check the exact staged version again immediately before its activation,
-after the orchestrator fence, then refresh source authority before upload. A
-replacement while another caller stages or retires must stop activation. An
-unchanged `wrangler` pair restores strict activation even when the
-pre-staging predecessor qualified for handoff; missing or inconsistent provenance
-stops activation. Failed or unknown retirement never grants this exception; core
-and other callers gain no exception from it.
+only Workers whose observed `last_deployed_from` is exactly `api` and whose
+active version carries no delivery annotation use the API handoff without
+Wrangler `--strict`. Annotated predecessors, and Wrangler, dashboard or unknown
+provenance, retain `--strict`. The handoff grants no retry or bypass of the
+existing source, resource and predecessor fences.
 
 ## Prepare persistent DEV
 
@@ -180,7 +162,7 @@ by this diagnostic. A matched result proves only that resource comparison at
 the time of this run, not deployment readiness, migration state or secret-value
 uniqueness. A mismatch authorizes no automatic repair or policy update.
 
-## Review and dispatch a PROD promotion
+## Promote every release to PROD
 
 Release production uses semantic-release's draft mode followed by the trusted
 `scripts/release/publish-complete-release.cjs` finalizer. Before publication it
@@ -220,283 +202,141 @@ make an old release eligible automatically. Governance activates that policy
 only after the reviewed producer is merged and qualified. Release publication
 and production promotion remain separate operations.
 
-The owner must review and approve the exact immutable stable `vN.N.N` release
-tag and SHA before promotion. Stop at that boundary; preparing a tag, artifact,
-workflow or pull request does not grant deployment approval. Never merge a PR
-or dispatch merely because CI succeeded or a release event arrived.
+Every published stable release promotes itself. The trusted protected-main
+`promote-production.yml` controller selects the release, computes every
+promotion coordinate from GitHub and Cloudflare state, and deploys it. No
+coordinate is typed, hand-computed or held outside GitHub and Cloudflare: the
+three production configurations, the resource policy and the deployment token
+exist only as `production` environment secrets.
 
-The `promote-production.yml` workflow accepts only `workflow_dispatch` on the
-trusted protected-main controller, with these explicit inputs:
+### Triggers and candidate selection
 
-| Input | Required proof |
-| --- | --- |
-| `tag` | immutable published stable release tag |
-| `source_sha` | exact tag target with successful protected main-push check |
-| `artifact_digest` | SHA-256 of the resolved selected-source deployable plan |
-| `configuration_digest` | SHA-256 of the exact protected three-role configuration |
-| `migration_digest` | SHA-256 of the complete selected-source migration ledger |
-| `expected_predecessor` | SHA-256 of JSON serialization of `[coreVersionId,publisherVersionId,rendezvousVersionId]` |
+The workflow runs only on `workflow_run` completion on `main` of
+`Semantic Release` (a push, or its own dispatch), `Finalize verified release
+draft` (the manual draft-publication path) or `Deploy development` (itself
+started by main-push `Check`) in this repository. It has no dispatch and no
+input.
 
-Digest inputs are 64 lowercase hexadecimal characters. Record exact private
-predecessor version IDs with the approval, without publishing them. Release
-provenance must resolve to the exact SHA and successful protected-main source
-validation; a mutable tag, prerelease, missing check or substituted artifact
-fails closed. Both selected source and trusted controller must be ancestors of
-fresh current main, allowing deliberate promotion of an older accepted release.
-The selected-source check job receives no production credentials and runs the
-selected release's own checks under that release's `.nvmrc` Node, so a release
-cut before a controller Node change stays promotable; the credentialed promote
-job always runs the controller's Node.
+Semantic-release publishes with the workflow token, which deliberately
+cannot start a `release` event, so release completion is observed through
+`workflow_run`. Every run ignores what triggered it and selects the
+**candidate**: GitHub's latest stable release (`/releases/latest`). The
+candidate is eligible only when it is published, immutable, not a draft or
+prerelease, its tag resolves to a commit that is an ancestor of current main,
+that commit has a successful main-push `Check`, and DEV has already accepted
+it. DEV delivers only main's tip, so a later main commit can fence the
+release's own DEV run. DEV acceptance is the newest first-attempt
+`Deploy development` run, among the 20 most recent successful ones (at most
+five job reads), that completed before this run was created and whose `deploy`
+job succeeded; its commit must be the release commit or a descendant of it.
+A delivery finishing mid-run never changes the evidence between fences. A
+release that is waiting on Check or DEV ends the run as a clean skip:
+whichever of those workflows completes later triggers another run. A draft
+left by the inactive publication gate is not yet the latest release, so the
+previous release stays the candidate. An integrity failure (mutable or
+prerelease latest release, moved tag, source not on main) fails the run. A
+release cut on a maintenance branch that GitHub marks latest is not on main,
+so it fails closed until the next main release; none exist today.
 
-Scope credentials to the production GitHub environment and enforce its
-protected-branch gate. The owner's explicit dispatch of the reviewed exact
-inputs is promotion approval; this policy adds no second human or required
-review count. Use one fixed production concurrency group with
-`cancel-in-progress: false`. Only the initial run attempt is eligible, within
-one hour of run creation; workflow reruns are rejected. Production credentials
-enter only the execution step after exact coordinate validation. The successful
-initial source-validation job is rechecked through the authenticated API at
-each authority fence. Any changed tag, digest, configuration, migration or
-predecessor requires new owner review and approval.
+### Plan, then promote exactly the plan
 
-`node scripts/production-promotion.mjs --dry-run` performs credential-free
-validation of the six input coordinates. It does **not** resolve bundles or
-prove the artifact, release, environment controls or live predecessor.
-`node scripts/production-promotion.mjs --plan` resolves the selected-source
-production plan against the protected three-role configs and produces actual
-deployable, configuration and migration digests without remote calls. Keep
-those private configs outside the checkout; verify the selected SHA before
-using the resulting coordinates. `npm run deploy:production:dry-run` provides
-local bundle/configuration checks; it performs no remote mutation. The live `--execute` controller is reserved for
-the authenticated, approved workflow, never a local deployment shortcut.
+1. `validate` (no credentials) authenticates the candidate, checks out its
+   exact commit and runs its own `npm ci` and `npm run check` under its own
+   pinned Node.
+2. `promote` (environment `production`) runs two controller steps:
+   - **Plan** materializes the three protected configurations and the resource
+     policy from environment secrets, resolves the candidate's deployable plan,
+     and reads the three live production versions from Cloudflare. It emits
+     only the artifact, configuration and migration digests and the
+     predecessor digest (SHA-256 of the JSON array of core, publisher and
+     rendezvous version IDs); version IDs themselves are never printed. If a
+     live version's delivery annotation names a source that is not an
+     ancestor of the candidate, it stops (no downgrade).
+   - **Promote** receives exactly those four digests plus tag and SHA and runs
+     the existing engine. All fail-closed fences are unchanged: the fresh plan
+     must equal the planned digests, the live predecessor must still equal the
+     planned predecessor at the point of use, the authority is re-read at every
+     mutation fence, migrations must match the ledger, and staging,
+     disabled-cohort proof, reconciliation and canaries run as before.
+
+When production already runs the candidate, the engine's existing no-op path
+runs: it uploads nothing, then still performs private directory reconciliation
+and the production canaries. Every main push therefore exercises production
+read paths once DEV has accepted it.
+
+### What replaces owner approval
+
+Owner approval moves from the dispatch to the source: the owner's reviewed
+merge to protected `main` is the approval. Production authority requires, at
+every fence: the protected-main controller on its first attempt within one
+hour of run creation; a trigger that is a successful same-repository main
+`Semantic Release` or `Deploy development` run; a triggering actor with write
+access; the candidate still
+being the latest stable release; the immutable release, Check and DEV
+evidence above; and the production environment's protected-branch policy.
+Removing the environment's required reviewer is a separate GitHub settings
+change that follows merge of this controller. While a reviewer is still
+configured the controller keeps honoring it, so runs wait for approval; an
+approval later than the one-hour run freshness window fails that run, and the
+next main push tries again. The triggering actor must be a human collaborator
+with write access: a bot or merge-queue push fails closed. The resource policy
+secrets must no longer contain `productionBootstrap` (they did not when this
+controller merged: DEV deliveries and the v4.53–v4.66 promotions passed
+validation that rejects a stale record).
+
+### Concurrency and ordering
+
+One fixed `metaserver-production-promotion` concurrency group with
+`cancel-in-progress: false` serializes every writer. GitHub keeps at most one
+pending run and replaces it with a newer one; since each run re-selects the
+latest release, a superseded run loses nothing. An older release never
+overwrites a newer one because (a) only the latest stable release is ever a
+candidate, re-checked at each authority fence, so a release published
+mid-run stops the older run before its next mutation; (b) the live source must
+be an ancestor of the candidate; and (c) the predecessor fence detects any
+writer that ran between plan and promote.
+
+### Failure and recovery
+
+A failed run never retries itself and reruns are rejected. The engine's
+existing recovery is unchanged: it stops before mutation on any fence, and a
+failed stage or canary leaves core circuits disabled and reports recovery
+`not-needed`, `proven` or `failed`. If a release whose commit descends from the
+selected one becomes latest between the `validate` job and the promote job's
+re-authentication, the older run ends cleanly as `release-superseded` before
+any credentialed step; any other change of the latest release fails. The next main push starts a fresh attempt
+with a fresh plan and predecessor; it promotes only the latest release, so the
+fix is a new release (fix forward). There is no rollback to an older tag through
+this workflow.
+To stop automatic promotion, disable the `Promote production` workflow in
+GitHub; enable it again to resume.
+
+### Bootstrap
+
+The one-use `productionBootstrap` transition (core native rate namespace `1008`
+and retirement of the two legacy caller signing secrets) completed in October
+2026, and its code is removed: the policy extension, the caller-retirement
+secrets PATCH, its provider qualification and the encrypted recovery artifacts.
+A resource policy that still contains `productionBootstrap` fails closed as
+schema drift before any provider access. A future transition of that kind needs
+its own reviewed design. The `ATRINIK_PRODUCTION_RECOVERY_PUBLIC_KEY`
+environment variable is no longer read.
+
+### Local tools
+
+`node scripts/production-promotion.mjs --dry-run` validates the six promotion
+coordinates in `ATRINIK_PROMOTION_*` without credentials or network. `npm run deploy:production:dry-run`
+provides local bundle and configuration checks. `--plan` and `--execute` run
+only inside the authenticated workflow; there is no local deployment shortcut.
 
 ## Ordered deployment and acceptance
 
-The initial legacy PROD upgrade may use the reviewed one-use
-`productionBootstrap` policy extension with schema
-`production-core-and-callers-bootstrap-v1`. It binds selected source SHA,
-expected predecessor digest, the three predecessor versions and the complete
-ordinary-Worker/tag/native-rate inventory. The policy declares
-`nativeInventoryScope: "ordinary-workers"` and `dispatchNamespaces: "unassessed"`;
-it does not claim account-wide namespace uniqueness or dispatch absence. Keep
-actual legacy caller secret names and key-ID variables in the baseline policy;
-keep the core access-rate binding absent. The only permitted addition is core
-`ACCESS_ROUTE_RATE_LIMITER`, native namespace `1008`, with limit 16 per 60 seconds.
-The controller checks the ordinary-Worker inventory for competing use and proves
-the disabled predecessor before the first upload. Governed DEV/PROD resource
-isolation remains required, and any known namespace conflict blocks the upgrade.
-Governed cohorts must retain one 100% active version equal to latest. An unrelated
-Worker's latest version may differ from its sole active version only when both
-version-specific binding reads and current settings prove identical native-rate
-tuples. Recheck latest, active and deployment identities after those reads; any
-change, mixed deployment or differing native resource graph stops the census.
-This inspects existing versions without changing unrelated Workers.
-
-An interrupted attempt may already have provisioned the exact core rate binding
-and staged disabled callers, with either caller retaining the exact obsolete pair
-or already having zero secrets.
-A separately approved `productionBootstrap.nativeRateAlreadyProvisioned: true`
-supports only that observed baseline: exactly one `ACCESS_ROUTE_RATE_LIMITER`
-binding at namespace `1008`, limit 16 and period 60, on the production core.
-Other Workers, aliases, duplicates, different tuples and missing bindings fail
-validation. With the field absent, the original baseline still forbids `1008`;
-explicit false or nonboolean values are invalid. The desired configuration retains
-the existing single binding without normalizing duplicate input.
-
-Each caller baseline must have either exactly the two legacy signing secrets or,
-only under this opt-in, zero secrets. A zero-secret caller must have no key-ID
-bindings and every role-specific circuit explicitly disabled. A pair-bearing
-caller must have either the original valid distinct key-ID pair or, under this
-opt-in, completely absent key IDs with every role-specific circuit disabled
-(`PUBLISH_ENABLED` and `GAME_PUBLISH_ENABLED` for publisher, `RENDEZVOUS_ENABLED`
-for rendezvous). Partial, malformed or duplicate key-ID bindings fail. The new
-policy must record the actual variables, resources and three predecessor versions;
-fresh provider observations and each caller's pre-upload version/variable checks
-remain mandatory. The flag alone proves no selected-source identity.
-
-This path starts at the baseline phase. It still uploads and verifies the disabled
-core before either caller can enter retirement, then stages and proves each caller's
-selected module bytes, runtime and controls before removing its secrets. An existing
-rate cannot substitute for the core confirmation step or fresh caller staging.
-The approved policy fixes each role's disposition before any mutation: a pair
-requires one new retirement and two genuine encrypted artifacts (intent and receipt);
-an empty baseline requires a dedicated read-only observation and zero retirement
-artifacts. Mixed baselines therefore require two artifacts, and two empty callers
-require none. The empty role never creates a retirement recorder, calls PATCH,
-enters uncertain retirement state, or claims a completed retirement. Its new
-Wrangler version must prove both secret projections empty, no key IDs, selected
-module bytes, exact stage tag/message and disabled configuration, sole active/latest
-version, full peer invariants and fresh fences. A distinct private observation
-proof freezes that version and Wrangler provenance. Both paths recheck their exact
-UUID immediately before activation. The empty path reports failures with
-`callerObservation.mutationState=not-invoked`, never `response-accepted`. Failed
-retirements retain their uncertain state and consumed intents; never replay an old
-attempt. Obtain fresh topology evidence, a new policy/plan digest and owner approval
-of the actual predecessor before a new dispatch. No automatic policy rewrite or
-completed-bootstrap shortcut is introduced.
-
-The approved `recovery` policy pins the owner's RSA public SPKI fingerprint and
-requests 90-day artifact retention through `retentionDays: 90`. Without another
-field it also requires 90 effective days from artifact creation, retaining only
-the existing one-second timestamp rounding allowance. GitHub caps public-repository
-artifact retention at [90 days](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#configuring-the-retention-period-for-checks-workflow-runs-commit-statuses-artifacts-and-logs-in-your-repository).
-Observed expiry can be anchored to workflow creation, shortening the interval
-after artifact creation. An explicitly approved `minimumEffectiveRetentionDays: 89`
-in `recovery` permits this case while requiring a full 89 days after artifact
-creation, with no rounding shortfall. It still requests 90 days; lower caps fail
-the metadata proof. No other explicit minimum is accepted. This opt-in changes
-the resource-policy and deployable-plan digests and requires fresh approval;
-the controller never changes the protected policy automatically.
-
-Supply only the public recipient in the protected production
-variable `ATRINIK_PRODUCTION_RECOVERY_PUBLIC_KEY`; retain the private key locally
-and rehearse decryption before live use. After new code is staged disabled, each
-pair-bearing caller's consumed intent must be encrypted and its immutable GitHub Actions
-artifact finalized and verified before the single guarded operation removes the
-two obsolete signing secrets. Verify and retain a separate encrypted receipt and
-prove the exact empty secret inventory before activation. No raw private policy
-is uploaded. Uncertain intent persistence stops before removal; uncertain removal
-or receipt persistence blocks activation and uses new-code disabled-core recovery.
-Preserve the artifact provenance and export recoverable records before retention
-expires. No manual binding preprovisioning or legacy rollback is part of this
-path. After successful transition, retire the bootstrap extension in favor of a
-fresh strict observed policy and new approved plan before another promotion.
-
-Owner recovery helpers validate both policy forms. For qualification, pass
-`minimumRetentionDays: recovery.minimumEffectiveRetentionDays ?? recovery.retentionDays`
-to `downloadRecoveryArtifact`; its default remains 90. For read-only inspection
-of an existing, still-live artifact, the owner may explicitly pass
-`minimumRetentionDays: 0`. Inspection still verifies the exact run/controller,
-artifact identity, archive digest and ciphertext provenance before decryption;
-it grants no mutation or intent-retry authority. The retirement writer derives
-its minimum solely from the approved policy and cannot use inspection mode.
-The closed failure reason `recovery-artifact-effective-retention-rejected`
-identifies an insufficient authenticated retention interval without exposing
-private artifact metadata. A failed upload/readback still consumes the intent;
-never retry it. Observe the current topology and existing attempt evidence before
-preparing any newly authorized attempt coordinate.
-
-New caller retirement writes use the v4 contract and exactly one
-`PATCH /accounts/{account_id}/workers/scripts/{script_name}/secrets-bulk`
-with `Content-Type: application/merge-patch+json`. Its complete body is:
-
-```json
-{"secrets":{"SOURCE_TAG_KEY_CURRENT":null,"SOURCE_TAG_KEY_PREVIOUS":null}}
-```
-
-[Cloudflare documents null-valued deletion and creation of one new version](https://developers.cloudflare.com/api/resources/workers/subresources/scripts/subresources/secrets/methods/bulk_update/).
-The new contract supplies no `version_tags`. The independently reviewed isolated
-canary observed the exact post-operation annotation object
-`{"workers/triggered_by":"secret"}` in both settings and the active version.
-The earlier namespaced-key and short-key annotation-preservation experiments
-remain negative evidence. Their consumed intents cannot be retried, relabeled or
-completed retrospectively under v4.
-
-The fixed controller-owned
-`deployment/caller-retirement-provider-qualification.json` uses the new
-`atrinik-caller-retirement-provider-qualification-v2` schema. Its reviewed evidence
-binds the account hash, bare PATCH contract, actual request/controller/snapshot/result
-hashes, independent review and all nine operation measurements. The probe removed
-two dummy secrets from an isolated Worker and verified its eventual absence. It
-had an empty nonsecret binding inventory; it does not prove preservation of a real
-production configuration. Production names are fixed separately in the source
-contract. `productionAuthorized: false` and `productionContractSatisfied: false`
-remain explicit. Every production operation still requires full module,
-configuration, control, peer and source checks. No live authority comes from this
-historical capability qualification.
-
-The loader opens only that controller-owned regular file with no symlink
-following, bounds it to 16 KiB, rejects duplicate/ambiguous JSON encoding, and
-validates the exact contract and account. There is no environment or input-path
-override. Only this loader creates the frozen in-process capability; standalone
-parsing cannot. A missing, null, old-schema, wrong-account or invalid qualification
-blocks plan generation, inventory, artifact setup and staging for any pair-bearing
-bootstrap. Ordinary delivery and both-empty bootstraps do not require it. The
-retirement operation and transport recheck the capability at the point of use.
-The exact file-byte digest participates in the deployable plan and every v4 intent;
-a qualification change requires a new approved plan.
-
-V4 rejects any extra body fields, annotations, `version_tags`, accessors, undefined
-injections or changed secret names/values. Its request digest includes the explicit
-v4 operation identity; a historical v2 request cannot dispatch through the new
-transport despite its identical JSON body. The timestamped predecessor and
-`selectedIdentity` bind the uploaded UUID, source, deployable/configuration/bundle
-digests, controller SHA, run ID and run attempt. The full predecessor must still
-carry the approved staged tag/message. The durable encrypted intent is finalized
-and independently read back before the single PATCH. No retry or rollback is
-provided. Deadline, response bounds and redirect rejection remain unchanged.
-
-Post-write success requires a new sole active/latest version and deployment,
-zero secrets in both binding inventories, and the exact closed annotation object
-above in both settings and retained `versionAnnotations`. All other settings,
-nonsecret bindings, module bytes, runtime configuration, controls, peers and
-namespaces must be preserved, subject only to the narrow service metadata
-transitions described below. The receipt contains the complete timestamped
-`after` snapshot, its time-excluded digest and the full intent. Its encrypted
-artifact must also finalize and pass independent readback before the operation
-creates a private in-process retirement proof. After these durable checks, cohort
-acceptance takes a distinct full provider snapshot with its own unchanged
-10-second handoff limit. It binds the same live proof, exact retired UUID and own
-state, complete receipt-bound peer graph and namespaces, and current cohort.
-The original snapshot, intent, receipt timestamps and capability stay unchanged;
-this read grants no second PATCH, retry, or renewed execution authority. The
-subsequent confirmation and fenced readback remain required before activation.
-
-Only this proof permits the temporary annotationless retired caller state. It is
-bound to this delivery invocation and selected identity. A serialized receipt,
-recovery observation, forged object, other role or another run cannot recreate it.
-Every later staged-topology and activation read checks the exact retired UUID,
-complete own snapshot, selected configuration/module/control and a fresh full
-cohort. A separate cohort guard admits only a single recorded, verified upload by
-this run, validates its selected source/configuration/module/new UUID, and compares
-every unrelated peer and namespace exactly. It admits that full graph immediately
-after the authorized readback, before another role can transition. This permits
-publisher activation before rendezvous without accepting unrelated peer drift.
-The topology identity is explicitly the authenticated predecessor identity;
-remote annotations are never invented or inserted into provider data. Core,
-ordinary staging, secret-free observation and final active topology keep normal
-annotation validation. The final active upload restores the full selected-source
-annotations. Changed receipt snapshots or outer handoff UUID/provenance fail
-before activation, retaining consumed-operation diagnostics.
-
-Target service modification timestamps may advance only within the observed
-predecessor/post-read window. Deployment identifiers must follow the separately
-read fresh version/deployment coordinates. Service provenance may change only
-from `wrangler` to `api`; the active-version
-`resources.script.last_deployed_from` may make that same transition only when
-consistent with the service transition. All other settings, resource metadata,
-control fields, peers and global namespaces remain exactly preserved, including
-unknown fields. A later observation is not proof of an earlier failed exception.
-
-Historical v1 intents retain their original settings endpoint and settings-body
-digest only in the read-only observer. They never authorize the v4 bulk-secret
-writer and cannot be relabeled as its request. V1 omitted the predecessor capture
-time, so the observer validates its historical digest binding and then stops with
-`historical intent lacks authenticated observation timestamp`. A caller-supplied
-time cannot fill that gap. Owner artifact inspection remains read-only; it cannot
-prove the original transition window. Do not invent or backdate that timestamp,
-replay an old intent or create a retrospective original receipt. The historical observer authenticates any newly retained `versionAnnotations` against settings before removing only that reader-added projection from its own/peer comparison. It preserves original intent bytes/digests and returns the actual unmodified observation; all other field drift still fails. The v2 decoder retains its original exact pair-only body, full endpoint and
-timestamped predecessor digest interpretation. It remains read-only; a v2 request
-cannot dispatch through the v4 writer. A successful v2 or v3
-read-only terminal is separately labeled observational recovery and creates no
-original receipt. Both timestamped schemas reject missing or substituted timestamps. V3 observation
-requires its original qualification digest but never mints a mutation capability
-from that digest. V4 read-only observation validates its original bare request, selected identity and closed annotation-loss post-state, but likewise never creates a runtime proof or original receipt. The pure `verifyCallerRetirementReceiptV4` inspector authenticates retained document relationships against an independently supplied qualification digest; it has no mutation or capability path. The JWE outer
-envelope remains v1; the inner document identifies the operation schema without
-relabeling or rewriting historical artifacts.
-
 The production controller shares a single GET scheduler across its account API
-resource and native-rate inventories, native control-plane reads
-and six-Worker caller snapshots. Starts are at least 334 milliseconds apart,
-without burst credits, regardless of credential. At most 128 outstanding governed
-calls are admitted. Queue waits count against the original request signal; no
-request deadline is renewed. Both captures and all PROD/DEV peers remain required.
-A caller snapshot still expires after 120 seconds, and the final GitHub-only
-authority check must leave the current snapshot within its 10-second handoff age.
-The 54-request capture fanout leaves about 2.3 seconds for the last response under
-its existing 20-second deadline. Slower tails stop before PATCH instead of widening
-that deadline. A 3,400-read pacing model takes about 19 minutes before additional
-network/build time; the 30-minute workflow and 60-minute authority caps remain.
+resource inventories and native control-plane reads. Starts are at least 334
+milliseconds apart, without burst credits, regardless of credential. At most 128
+outstanding governed calls are admitted. Queue waits count against the original
+request signal; no request deadline is renewed. All PROD/DEV peers remain
+required. The 30-minute workflow and 60-minute authority caps remain.
 
 [Cloudflare documents a cumulative 1,200-request five-minute API limit](https://developers.cloudflare.com/fundamentals/api/reference/limits/).
 The controller's budget covers fewer than 900 GET starts in that interval.
@@ -510,32 +350,9 @@ as the cause of an earlier failure.
 An observed 429 closes the scheduler to pending and new account GETs. It does not
 retry, drain, honor a response header as authority to continue, or reuse a cached
 fence. Other failed reads also fail their operation. This can prevent proof of
-disabled-core recovery; retain the uncertain state and obtain fresh operator
-observations before any newly authorized attempt. Mutation methods and GitHub
-requests retain their existing transport, and no write retries are introduced.
-
-Retirement failure records retain their existing reason and add an optional
-`retirement` object only for a privately branded failure. Its closed `phase`
-identifies the initial proof, intent proof, post-intent fence, current read or
-comparison, staged proof, final authority, freshness, PATCH, post-read,
-post-verification, post-fence or receipt proof. Closed `category`, `mutationState`
-and optional `readTransportState` distinguish a rejected proof from a queued,
-attempted or rejected GET. Only allowlisted integer HTTP statuses may accompany
-a GET transport failure. No arbitrary error property, provider body/header,
-URL, token or private document digest is reflected. PATCH transport state
-distinguishes no dispatch, an unknown attempted outcome, a received response and
-an accepted response; even acceptance still requires strict post-read comparison
-and durable receipt proof. None of these fields grants intent-replay authority.
-
-Secret-free caller failures instead retain `callerObservation.phase` as
-`staged-observation` or `activation`, with `mutationState: not-invoked`.
-Their closed `stage` identifies the initial fence, read, freshness, snapshot or
-staged proof, post-fence, observation proof, version readback or proof, provenance
-proof, activation proof, or final authority. Completion wrappers preserve the
-first branded observation failure. Closed `category` and optional
-`readTransportState` and allowlisted `httpStatus` come only from the trusted read
-transport brand; other failures report `verification-failed`. These fields do
-not expose arbitrary errors or establish the cause of a historical failure.
+disabled-core recovery; retain the uncertain state, and the next release's run
+starts from a fresh plan. Mutation methods and GitHub requests retain their
+existing transport, and no write retries are introduced.
 
 The trusted controller owns the Wrangler executable, its working directory and
 validated toolchain pins. The selected release supplies absolute application
@@ -593,9 +410,8 @@ migration or reopen core before coherent readback.
 
 DEV may fix forward from the exact current main after the separately
 authorized prerequisite and exact ledger readback. PROD does not reuse an old
-run: reconcile its one-use attempt and active phase, then obtain a newly
-reviewed attempt bound to the exact release, digests and current predecessor.
-Do not automatically substitute current main for the approved release.
+run: the next main push plans a fresh attempt against the current predecessor,
+and promotes only the latest stable release.
 During outages preserve the journal, leave the safest circuit state, and
 continue unrelated repository validation. Emergency manual production action
 requires separate incident authorization and the same exact-source, schema,
