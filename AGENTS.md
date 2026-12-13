@@ -171,9 +171,11 @@
   encrypted, core-only, zone-scoped, and absent from logs and persistence.
 - Use `scripts/static_origin_canary.py` for public static-origin evidence. It is
   deliberately credential-free and read-only, defaults to non-production DNS,
-  bounds every response and convergence retry, and must never grow Cloudflare
-  API mutation or token handling. Resource/rule changes remain separately
-  authorized operator actions.
+  bounds every response, transient transport retry and convergence retry,
+  retries only timeouts, resets/refusals/aborts, TLS handshake EOFs, truncated
+  transfers and edge 5xx within the convergence deadline, and must never grow
+  Cloudflare API mutation or token handling. Resource/rule changes remain
+  separately authorized operator actions.
 - Route every direct-hostname write through `isCanonicalHostname()` before D1.
   SQLite independently enforces the bounded ASCII representation but has no
   Unicode/IDNA tables; direct administrative hostname writes are unsupported.

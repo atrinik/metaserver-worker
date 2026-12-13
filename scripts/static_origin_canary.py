@@ -12,9 +12,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
+import http.client
 import ipaddress
 import json
+import math
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -95,6 +98,13 @@ GENERATION = re.compile(r"^[1-9][0-9]{0,19}$")
 SERVER_ID = re.compile(r"^[0-9a-f]{64}$")
 MAX_UINT64 = 18_446_744_073_709_551_615
 MAX_ERROR_BYTES = 64 * 1024
+# One public request is attempted at most this many times when it times out,
+# is reset, is cut short, or receives an edge 5xx. Backoff precedes the second
+# and third attempt; no retry starts unless the minimum timeout still fits
+# before the convergence deadline after its backoff.
+TRANSPORT_ATTEMPTS = 3
+TRANSPORT_RETRY_DELAYS = (0.5, 1.0)
+MINIMUM_RETRY_TIMEOUT = 0.25
 
 
 class CanaryError(RuntimeError):
@@ -214,14 +224,88 @@ def _headers(message) -> Mapping[str, tuple[str, ...]]:  # noqa: ANN001
     return {name: tuple(items) for name, items in values.items()}
 
 
-def network_fetch(timeout: float) -> Fetch:
-    opener = urllib.request.build_opener(_NoRedirect())
+def transient_transport_error(error: BaseException) -> bool:
+    """Return whether one request failed in transit rather than by contract.
 
-    def fetch(
+    Only timeouts, connection resets/refusals/aborts, a TLS connection closed
+    mid-handshake, and truncated bodies qualify. TLS verification, DNS and
+    protocol-syntax failures are not transient and fail on first occurrence.
+    """
+    if isinstance(error, urllib.error.URLError) and not isinstance(
+        error, urllib.error.HTTPError
+    ):
+        error = error.reason  # type: ignore[assignment]
+    return isinstance(
+        error,
+        (TimeoutError, ConnectionError, ssl.SSLEOFError, http.client.IncompleteRead),
+    )
+
+
+def transport_failure_kind(
+    failure: BaseException | None, response: HttpResponse | None
+) -> str:
+    if failure is None:
+        assert response is not None
+        return f"HTTP {response.status}"
+    if isinstance(failure, urllib.error.URLError) and isinstance(
+        failure.reason, BaseException
+    ):
+        failure = failure.reason
+    return type(failure).__name__
+
+
+def truncated_length(
+    method: str, status: int, headers: Mapping[str, tuple[str, ...]], body: bytes,
+    maximum_bytes: int,
+) -> int | None:
+    """Return the declared length of a body the connection cut short.
+
+    http.client returns a short body without raising when a fixed-length
+    response's connection closes early (including a suppressed TLS ragged
+    EOF). Only one exact decimal Content-Length within the read bound counts;
+    anything else is left to the contract validators.
+    """
+    declared = headers.get("content-length", ())
+    if (
+        method == "HEAD"
+        or 100 <= status < 200
+        or status in (204, 304)
+        or headers.get("transfer-encoding")
+        or len(declared) != 1
+        or not declared[0].isascii()
+        or not declared[0].isdecimal()
+    ):
+        return None
+    length = int(declared[0])
+    return length if len(body) < length <= maximum_bytes else None
+
+
+def network_fetch(
+    timeout: float,
+    deadline: float | None = None,
+    now: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> Fetch:
+    """Build the public HTTPS transport with a bounded transient retry.
+
+    A request that times out, is reset, is cut short, or receives an edge 5xx
+    is attempted at most TRANSPORT_ATTEMPTS times. A retry starts only while
+    MINIMUM_RETRY_TIMEOUT still fits before ``deadline`` after its backoff, and
+    its socket timeout is clipped to that deadline. Any other response is
+    returned to the contract validators unchanged, so a content or policy
+    mismatch still fails on its first occurrence. Every canary request is a
+    bodyless, credential-free probe, so repeating one has no side effect.
+    """
+    opener = urllib.request.build_opener(_NoRedirect())
+    now_function = time.time if now is None else now
+    sleep_function = time.sleep if sleep is None else sleep
+
+    def fetch_once(
         method: str,
         url: str,
         headers: Mapping[str, str],
         maximum_bytes: int,
+        request_timeout: float,
     ) -> HttpResponse:
         request = urllib.request.Request(
             url,
@@ -232,24 +316,79 @@ def network_fetch(timeout: float) -> Fetch:
                 **headers,
             },
         )
-        response = None
         try:
-            response = opener.open(request, timeout=timeout)
+            response = opener.open(request, timeout=request_timeout)
         except urllib.error.HTTPError as error:
             response = error
-        except (OSError, urllib.error.URLError) as error:
-            fail(f"{method} {url} failed: {error}")
         try:
             body = response.read(maximum_bytes + 1)
             if len(body) > maximum_bytes:
                 fail(f"{method} {url} exceeded {maximum_bytes} bytes")
-            return HttpResponse(
-                status=int(response.status),
-                headers=_headers(response.headers),
-                body=body,
+            status = int(response.status)
+            response_headers = _headers(response.headers)
+            declared = truncated_length(
+                method, status, response_headers, body, maximum_bytes
             )
+            if declared is not None:
+                raise http.client.IncompleteRead(body, declared - len(body))
+            return HttpResponse(status=status, headers=response_headers, body=body)
         finally:
             response.close()
+
+    def remaining() -> float:
+        return math.inf if deadline is None else deadline - now_function()
+
+    def fetch(
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        maximum_bytes: int,
+    ) -> HttpResponse:
+        request_timeout = timeout
+        attempt = 1
+        while True:
+            response: HttpResponse | None = None
+            failure: BaseException | None = None
+            try:
+                response = fetch_once(
+                    method, url, headers, maximum_bytes, request_timeout
+                )
+            except CanaryError:
+                raise
+            except (OSError, http.client.HTTPException) as error:
+                if not transient_transport_error(error):
+                    fail(f"{method} {url} failed: {error}")
+                failure = error
+            if response is not None and not 500 <= response.status <= 599:
+                return response
+
+            retry = (
+                attempt < TRANSPORT_ATTEMPTS
+                and remaining() - TRANSPORT_RETRY_DELAYS[attempt - 1]
+                >= MINIMUM_RETRY_TIMEOUT
+            )
+            if retry:
+                sleep_function(TRANSPORT_RETRY_DELAYS[attempt - 1])
+                # Recheck after sleeping: an overslept backoff must not leave a
+                # zero or negative socket timeout.
+                request_timeout = min(timeout, remaining())
+                retry = request_timeout >= MINIMUM_RETRY_TIMEOUT
+            if not retry:
+                if response is not None:
+                    # The validators reject the final edge 5xx with their
+                    # usual status message.
+                    return response
+                fail(f"{method} {url} failed after {attempt} attempt(s): {failure}")
+            # Name the failure by class only: the delivery engine summarizes a
+            # failed canary from its first diagnostic-looking output line, which
+            # must stay the final error rather than a retried attempt.
+            print(
+                f"warning: {method} {url} attempt {attempt} of "
+                f"{TRANSPORT_ATTEMPTS}: {transport_failure_kind(failure, response)}; "
+                "retrying",
+                file=sys.stderr,
+            )
+            attempt += 1
 
     return fetch
 
@@ -1558,11 +1697,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("convergence must be between 1 and 300 seconds")
         origin, host = base_origin(args.base_url, args.allow_production)
         origin += alias_prefix(args.profile, args.alias_prefix)
+        # Taken before verify_static_origin starts its own clock, so a
+        # transport retry never outlasts the convergence deadline.
+        retry_deadline = time.time() + args.convergence_seconds
         result = verify_static_origin(
             origin,
             host,
             args.profile,
-            network_fetch(args.timeout),
+            network_fetch(args.timeout, deadline=retry_deadline),
             convergence_seconds=args.convergence_seconds,
         )
     except (CanaryError, ValueError) as error:
