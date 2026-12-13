@@ -648,6 +648,24 @@ export class RendezvousRoom extends DurableObject<CoreEnv> {
     }
   }
 
+  /**
+   * Private health probe for the core's `RendezvousHealth` read. Reports only
+   * whether this room holds an open, current, authenticated server control;
+   * never an identity, count, ticket or attachment. Hibernated pings never wake
+   * the room, so a long-lived control is otherwise invisible to health.
+   */
+  async hasLiveServerControl(): Promise<boolean> {
+    await this.initialized;
+    if (this.initializationFailed || this.teardownRecoveryRequired) return false;
+    // Same predicate as currentOpenServers(), without its teardown retries.
+    return this.ctx.getWebSockets("server").some((socket) => {
+      if (socket.readyState !== WebSocket.OPEN) return false;
+      const attachment = readServerAttachment(socket);
+      return attachment?.current === true &&
+        attachment.generation === this.currentGeneration;
+    });
+  }
+
   async alarm(): Promise<void> {
     await this.initialized;
     if (this.teardownRecoveryRequired) {

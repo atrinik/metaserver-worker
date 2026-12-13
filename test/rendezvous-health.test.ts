@@ -12,7 +12,9 @@ import {
   recordRendezvousHealthCanary,
   recordRendezvousSessionObservation,
   readRendezvousHealthSnapshot,
+  observeLiveRendezvousControl,
   RENDEZVOUS_HEALTH_FRESHNESS_SECONDS,
+  RENDEZVOUS_HEALTH_MAX_PROBED_SERVERS,
 } from "../src/rendezvous-health";
 import { RENDEZVOUS_TERMINAL_OUTCOMES } from "../src/rendezvous-contract";
 
@@ -311,3 +313,123 @@ async function healthRequest(
     ...(body === undefined ? {} : { body }),
   });
 }
+
+describe("rendezvous health live-control probe", () => {
+  const ids = (count: number, offset = 0) =>
+    Array.from({ length: count }, (_, index) => (index + offset + 1).toString(16).padStart(64, "0"));
+  async function present(serverIds: string[], lastSeen: number, profile = "classic-v3") {
+    for (const serverId of serverIds) {
+      // Presence references the publisher identity row.
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO publisher_replay
+           (server_id, profile, last_sequence, last_nonce, commit_token, updated_at)
+         VALUES (?, ?, '1', ?, ?, 0)`,
+      ).bind(serverId, profile, "1".repeat(32), "1".repeat(64)).run();
+      await env.DB.prepare(
+        `INSERT INTO server_presence
+           (profile, server_id, last_seen, rendezvous_token_hash,
+            rendezvous_generation, certificate, name, access_required)
+         VALUES (?, ?, ?, ?, ?, 'AA==', 'Live control test', 0)`,
+      ).bind(profile, serverId, lastSeen, "e".repeat(64), "f".repeat(64)).run();
+    }
+  }
+  const probeEnv = () => env as unknown as Parameters<typeof observeLiveRendezvousControl>[0];
+  const ttl = 86_400; // config.ts default listing TTL
+
+  beforeEach(async () => {
+    await env.DB.prepare("DELETE FROM server_denials").run();
+    await env.DB.prepare("DELETE FROM server_presence").run();
+    await env.DB.prepare("DELETE FROM publisher_replay").run();
+  });
+
+  it("records a fresh authenticated admission when a listed server holds a live control", async () => {
+    const [live, idle] = ids(2);
+    await present([live, idle], NOW);
+    const asked: string[] = [];
+    await expect(observeLiveRendezvousControl(probeEnv(), NOW, (serverId) => {
+      asked.push(serverId);
+      return { hasLiveServerControl: async () => serverId === live };
+    })).resolves.toBe(true);
+    expect(asked.sort()).toEqual([live, idle].sort());
+    const snapshot = await readRendezvousHealthSnapshot(env.DB, NOW);
+    expect(snapshot).toMatchObject({ status: "healthy", reason: "authenticated_admission",
+      recent_authenticated_admissions: 1, freshness: { state: "fresh" } });
+  });
+
+  it("leaves the aggregate unchanged without a live control, and on failing or hanging rooms", async () => {
+    await present(ids(3), NOW);
+    let call = 0;
+    await expect(observeLiveRendezvousControl(probeEnv(), NOW, () => {
+      call += 1;
+      if (call === 1) return { hasLiveServerControl: async () => false };
+      if (call === 2) return { hasLiveServerControl: async () => { throw new Error("SECRET room failure"); } };
+      return { hasLiveServerControl: () => new Promise<boolean>(() => {}) };
+    }, 10)).resolves.toBe(false);
+    expect(call).toBe(3);
+    await expect(readRendezvousHealthSnapshot(env.DB, NOW)).resolves.toMatchObject({ reason: "no_observation" });
+  });
+
+  it("probes only recent, non-denied Classic v3 presence, newest first and bounded", async () => {
+    const later = NOW + 2 * ttl;
+    const recent = ids(RENDEZVOUS_HEALTH_MAX_PROBED_SERVERS + 2);
+    await present(recent, later);
+    const [expired] = ids(1, 100);
+    await present([expired], later - ttl);
+    const [game] = ids(1, 200);
+    await present([game], later, "game-v2");
+    await env.DB.prepare("INSERT INTO server_denials (server_id, created_at) VALUES (?, ?)").bind(recent[0], later).run();
+    const asked: string[] = [];
+    await observeLiveRendezvousControl(probeEnv(), later, (serverId) => {
+      asked.push(serverId);
+      return { hasLiveServerControl: async () => false };
+    });
+    expect(asked).toHaveLength(RENDEZVOUS_HEALTH_MAX_PROBED_SERVERS);
+    expect(asked).not.toContain(recent[0]);
+    expect(asked).not.toContain(expired);
+    expect(asked).not.toContain(game);
+  });
+
+  it("the authenticated read probes once; an unauthorized read or a failing probe never changes the result", async () => {
+    let probes = 0;
+    const probe = async () => { probes += 1; };
+    const read = (token: string) => new Request(INTERNAL_RENDEZVOUS_HEALTH_URL, {
+      headers: { Authorization: `Bearer ${token}` } });
+    const healthEnv = { DB: env.DB, RENDEZVOUS_HEALTH_EXPORT_TOKEN: TOKEN };
+    expect((await handleRendezvousHealthRequest(read("wrong"), healthEnv, NOW, probe)).status).toBe(403);
+    expect(probes).toBe(0);
+    expect((await handleRendezvousHealthRequest(read(TOKEN), healthEnv, NOW, probe)).status).toBe(200);
+    expect(probes).toBe(1);
+    const failing = await handleRendezvousHealthRequest(read(TOKEN), healthEnv, NOW,
+      async () => { throw new Error("SECRET probe failure"); });
+    expect(failing.status).toBe(200);
+    expect(await failing.text()).not.toContain("SECRET");
+  });
+});
+
+describe("rendezvous health probe never masks fresh evidence", () => {
+  const read = () => new Request(INTERNAL_RENDEZVOUS_HEALTH_URL, {
+    headers: { Authorization: `Bearer ${TOKEN}` } });
+  const healthEnv = () => ({ DB: env.DB, RENDEZVOUS_HEALTH_EXPORT_TOKEN: TOKEN });
+
+  it("keeps a fresh failed canary failed across the window boundary", async () => {
+    await recordRendezvousHealthCanary(env.DB, { type: "route", route: "failed",
+      authenticatedControl: "not_observed", recentAdmission: "not_observed" }, NOW);
+    let probes = 0;
+    const later = NOW + 299;
+    const response = await handleRendezvousHealthRequest(read(), healthEnv(), later,
+      async (now) => { probes += 1; await recordRendezvousAuthenticatedAdmission(env.DB, now); });
+    expect(probes).toBe(0);
+    expect(await response.json()).toMatchObject({ status: "failed", reason: "canary_failed" });
+  });
+
+  it("probes a stale aggregate and reports the live control as healthy", async () => {
+    await recordRendezvousAuthenticatedAdmission(env.DB, NOW);
+    let probes = 0;
+    const later = NOW + RENDEZVOUS_HEALTH_FRESHNESS_SECONDS + 1;
+    const response = await handleRendezvousHealthRequest(read(), healthEnv(), later,
+      async (now) => { probes += 1; await recordRendezvousAuthenticatedAdmission(env.DB, now); });
+    expect(probes).toBe(1);
+    expect(await response.json()).toMatchObject({ status: "healthy", reason: "authenticated_admission",
+      freshness: { state: "fresh" } });
+  });
+});

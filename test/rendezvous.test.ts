@@ -3868,3 +3868,33 @@ describe("RendezvousRoom hibernation, expiry, and privacy", () => {
     closeForCleanup(client, server);
   });
 });
+
+describe("RendezvousRoom private live-control probe", () => {
+  it("reports only whether a current authenticated server control is open", async () => {
+    const stub = room("live-control-probe");
+    await expect(stub.hasLiveServerControl()).resolves.toBe(false);
+    const server = await connect(stub, "server");
+    await expect(stub.hasLiveServerControl()).resolves.toBe(true);
+    closeForCleanup(server);
+    await closeRoomServersForCleanup(stub);
+    await expect(stub.hasLiveServerControl()).resolves.toBe(false);
+  });
+
+  it("ignores retired and stale-generation controls", async () => {
+    for (const change of [
+      (stored: Record<string, unknown>) => ({ ...stored, u: false }),
+      (stored: Record<string, unknown>) => ({ ...stored, g: "1".repeat(64) }),
+    ]) {
+      const stub = room("live-control-stale");
+      const server = await connect(stub, "server");
+      await expect(stub.hasLiveServerControl()).resolves.toBe(true);
+      await runInDurableObject(stub, (_instance, state) => {
+        for (const socket of state.getWebSockets("server"))
+          socket.serializeAttachment(change(socket.deserializeAttachment() as Record<string, unknown>));
+      });
+      await expect(stub.hasLiveServerControl()).resolves.toBe(false);
+      closeForCleanup(server);
+      await closeRoomServersForCleanup(stub);
+    }
+  });
+});
