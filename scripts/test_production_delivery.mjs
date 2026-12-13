@@ -410,11 +410,25 @@ test("scrubs provider overrides and credentials from every child", () => {
     WRANGLER_CI_OVERRIDE_NAME: "atrinik-metaserver",
     WRANGLER_CI_MATCH_TAG: "core-tag",
   };
-  assert.deepEqual(childEnvironment(input), {});
+  assert.deepEqual(childEnvironment(input), { WRANGLER_SEND_METRICS: "false" });
   assert.deepEqual(sanitizedChildEnvironment(input), {
     CLOUDFLARE_ACCOUNT_ID: "account",
     CLOUDFLARE_API_TOKEN: "deploy-token",
+    WRANGLER_SEND_METRICS: "false",
   });
+});
+
+test("every child policy turns Wrangler telemetry off and no parent value overrides it", () => {
+  const parent = { PATH: "/usr/bin", WRANGLER_SEND_METRICS: "true", DO_NOT_TRACK: "0",
+    ATRINIK_DELIVERY_ENVIRONMENT: "production" };
+  for (const policy of ["public", "deployment", "directory-reconciliation"]) {
+    const child = childEnvironment(parent, policy);
+    assert.equal(child.WRANGLER_SEND_METRICS, "false", policy);
+    assert.equal(Object.hasOwn(child, "DO_NOT_TRACK"), false, policy);
+    assert.equal(child.PATH, "/usr/bin", policy);
+  }
+  assert.equal(childEnvironment({}).WRANGLER_SEND_METRICS, "false");
+  assert.throws(() => childEnvironment(parent, "unreviewed"), /unknown subprocess environment policy/u);
 });
 
 test("artifact runtime authority never reaches application or provider subprocesses", () => {
@@ -422,7 +436,7 @@ test("artifact runtime authority never reaches application or provider subproces
     ACTIONS_RESULTS_URL: "https://artifact-runtime.invalid/", ACTIONS_RUNTIME_URL: "https://runtime.invalid/",
     ATRINIK_PRODUCTION_RECOVERY_PUBLIC_KEY: "public-recipient-but-parent-only" };
   for (const policy of ["public", "deployment", "directory-reconciliation"])
-    assert.deepEqual(childEnvironment(privateRuntime, policy), {});
+    assert.deepEqual(childEnvironment(privateRuntime, policy), { WRANGLER_SEND_METRICS: "false" });
 });
 
 test("rejects every unmodeled Wrangler authority family", () => {
@@ -1308,7 +1322,7 @@ test("directory proxy is account-bound and grants only the private remote entryp
     ATRINIK_PRODUCTION_CORE_CONFIG: "private",
     WRANGLER_CI_MATCH_TAG: "test-core-tag", WRANGLER_CI_OVERRIDE_NAME: "atrinik-metaserver",
     UNREVIEWED_SECRET: "parent-only" }, "directory-reconciliation");
-  assert.deepEqual(child, authorityEnvironment);
+  assert.deepEqual(child, { ...authorityEnvironment, WRANGLER_SEND_METRICS: "false" });
 });
 
 test("directory proof binds fresh complete aliases to the selected environment", () => {
@@ -1671,10 +1685,11 @@ test("production exact-tag no-op refuses an equivalent different source", () => 
 test("promotion credentials reach only the independently authorized reconciliation child", () => {
   const environment = { GITHUB_TOKEN: "github-secret", ATRINIK_DELIVERY_ENVIRONMENT: "production",
     ATRINIK_DELIVERY_SOURCE_ROOT: "/selected", ATRINIK_PRODUCTION_CORE_CONFIG: "private-config" };
-  for (const policy of ["public", "deployment"]) assert.deepEqual(childEnvironment(environment, policy), {});
+  for (const policy of ["public", "deployment"])
+    assert.deepEqual(childEnvironment(environment, policy), { WRANGLER_SEND_METRICS: "false" });
   assert.deepEqual(childEnvironment(environment, "directory-reconciliation"), {
     GITHUB_TOKEN: "github-secret", ATRINIK_DELIVERY_ENVIRONMENT: "production",
-    ATRINIK_DELIVERY_SOURCE_ROOT: "/selected",
+    ATRINIK_DELIVERY_SOURCE_ROOT: "/selected", WRANGLER_SEND_METRICS: "false",
   });
 });
 
