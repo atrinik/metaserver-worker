@@ -1273,7 +1273,7 @@ function directoryProof(core, now = 2_000_000_000) {
 function proxyEnvironment() {
   return {
     ATRINIK_DELIVERY_ENVIRONMENT: "production", GITHUB_ACTIONS: "true",
-    GITHUB_EVENT_NAME: "workflow_dispatch", ATRINIK_PROMOTION_SHA: "a".repeat(40),
+    GITHUB_EVENT_NAME: "workflow_run", ATRINIK_PROMOTION_SHA: "a".repeat(40),
     CLOUDFLARE_ACCOUNT_ID: "a".repeat(32), CLOUDFLARE_API_TOKEN: "test-only",
   };
 }
@@ -1295,6 +1295,10 @@ test("directory proxy is account-bound and grants only the private remote entryp
     assert.throws(() => validateDirectoryProxyInput(value, proxyEnvironment()), /authority rejected/u);
   }
   assert.throws(() => validateDirectoryProxyInput(proxy, {}), /authority rejected/u);
+  // Production promotion is automatic: the retired manual dispatch grants nothing.
+  for (const event of ["workflow_dispatch", "push", "pull_request"])
+    assert.throws(() => validateDirectoryProxyInput(proxy, { ...proxyEnvironment(), GITHUB_EVENT_NAME: event }),
+      /authority rejected/u);
   assert.throws(() => directoryReconciliationProxyConfiguration({ ...core, name: "other-core" }),
     /target identity/u);
   const authorityEnvironment = proxyEnvironment();

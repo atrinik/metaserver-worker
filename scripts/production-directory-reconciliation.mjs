@@ -19,7 +19,8 @@ export function validateDirectoryProxyInput(config, environment) {
     ? environment.GITHUB_ACTIONS === "true" && environment.GITHUB_EVENT_NAME === "workflow_run" &&
       /^[0-9a-f]{40}$/u.test(environment.ATRINIK_DEVELOPMENT_SHA ?? "")
     : target === "production" && environment.GITHUB_ACTIONS === "true" &&
-      environment.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+      // Automatic promotion runs only on workflow_run; its authority is re-proven below.
+      environment.GITHUB_EVENT_NAME === "workflow_run" &&
       /^[0-9a-f]{40}$/u.test(environment.ATRINIK_PROMOTION_SHA ?? "");
   if (!coordinatesValid ||
       !environment.CLOUDFLARE_API_TOKEN ||
