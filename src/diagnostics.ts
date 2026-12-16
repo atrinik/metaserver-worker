@@ -50,6 +50,20 @@ export function logBlacklistMatch(
   });
 }
 
+export type RendezvousRoomControl = "live" | "none";
+
+/**
+ * Deliberate exception to "do not log routine success": one line each time a
+ * published rendezvous room's instance is constructed again (hibernation wake,
+ * health probe of an idle room, or a platform reset). Starts that ran teardown
+ * recovery report nothing. `none` also follows clean closes, retirement and
+ * supersession, so it only identifies a platform reset when correlated with a
+ * server-side abrupt drop that has no `rendezvous_control_disconnected` line.
+ */
+export function logRendezvousRoomStarted(control: RendezvousRoomControl): void {
+  console.info({ event: "rendezvous_room_started", control });
+}
+
 export function logUnexpectedError(
   handler: DiagnosticHandler,
   code: UnexpectedErrorCode,
