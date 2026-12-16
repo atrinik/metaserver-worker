@@ -219,8 +219,10 @@
   log routine success, expected `404`, rate-limit, or open-circuit traffic; use
   aggregate platform metrics/WAF analytics for traffic measurements. The one
   exception is `rendezvous_room_started` (`control`: `live`/`none` only), one
-  line per published room instance start, kept to tell platform resets of
-  hibernated controls from transport drops (atrinik/classic#630).
+  line per published room instance start (health probes of idle rooms make
+  most of them), kept to tell platform resets of hibernated controls from
+  transport drops when correlated with server-side drop logs
+  (atrinik/classic#630).
   Rendezvous control-loss diagnostics must suppress deliberate retirement and
   superseded controls using local/durable state, including after hibernation;
   never infer local intent from a peer's close code or reason. Keep raw error

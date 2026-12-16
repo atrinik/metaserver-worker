@@ -3404,6 +3404,7 @@ describe("RendezvousRoom hibernation, expiry, and privacy", () => {
     const oldClientClosed = nextClose(oldClient, "quarantined old client");
     const replacementClosed = nextClose(replacement, "quarantined replacement");
     await evictDurableObject(stub);
+    const started = vi.spyOn(console, "info").mockImplementation(() => undefined);
     const reconstructed = await runInDurableObject(
       stub,
       async (instance, state) => ({
@@ -3413,6 +3414,10 @@ describe("RendezvousRoom hibernation, expiry, and privacy", () => {
         ),
       }),
     );
+    // The room quarantined its own control; that is not a platform reset.
+    const startedCalls = roomStartedCalls(started);
+    started.mockRestore();
+    expect(startedCalls).toEqual([]);
     expect(reconstructed).toEqual({
       oldInstance: undefined,
       recovery: undefined,
@@ -3541,6 +3546,25 @@ describe("RendezvousRoom hibernation, expiry, and privacy", () => {
       }]]);
     } finally {
       logged.mockRestore();
+    }
+  });
+
+  it("keeps a restarted room serving when its start log throws", async () => {
+    const stub = room("room-started-log-throws");
+    const server = await connect(stub, "server");
+    await evictDurableObject(stub);
+    const logged = vi.spyOn(console, "info").mockImplementation(() => {
+      throw new Error("logging unavailable");
+    });
+    try {
+      expect(await runInDurableObject(
+        stub,
+        (instance: RendezvousRoom) => instance.hasLiveServerControl(),
+      )).toBe(true);
+      expect(roomStartedCalls(logged)).toHaveLength(1);
+    } finally {
+      logged.mockRestore();
+      closeForCleanup(server);
     }
   });
 

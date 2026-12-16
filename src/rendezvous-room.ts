@@ -167,8 +167,12 @@ export class RendezvousRoom extends DurableObject<CoreEnv> {
     super(ctx, env);
     this.admissions = new RendezvousAdmissionStore(ctx.storage);
     this.initialized = ctx.blockConcurrencyWhile(async () => {
+      // Recovery quarantines the control itself; a start that ran it would
+      // look like a platform reset, so it reports nothing.
+      let recoveredThisStart = false;
       try {
         if (await ctx.storage.get<boolean>(TEARDOWN_RECOVERY_KEY) === true) {
+          recoveredThisStart = true;
           this.teardownRecoveryPersisted = true;
           this.teardownRecoveryRequired = true;
           if (this.closeSocketsForTeardownRecovery()) {
@@ -187,7 +191,7 @@ export class RendezvousRoom extends DurableObject<CoreEnv> {
         this.admissions.initialize();
         this.admissionsInitialized = true;
         this.replayTagKeys = await requiredSourceTagKeyRing(env);
-        if (this.currentGeneration !== null && !this.teardownRecoveryRequired) {
+        if (this.currentGeneration !== null && !recoveredThisStart) {
           this.logRoomStarted();
         }
       } catch {
