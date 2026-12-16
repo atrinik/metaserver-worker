@@ -8,7 +8,7 @@ import { DurableObject } from "cloudflare:workers";
 
 import type { CoreEnv } from "./core-env";
 import type { DirectoryProfile } from "./directory-state";
-import { logUnexpectedError } from "./diagnostics";
+import { logRendezvousRoomStarted, logUnexpectedError } from "./diagnostics";
 import type { UnexpectedErrorCode } from "./diagnostics";
 
 import {
@@ -187,6 +187,9 @@ export class RendezvousRoom extends DurableObject<CoreEnv> {
         this.admissions.initialize();
         this.admissionsInitialized = true;
         this.replayTagKeys = await requiredSourceTagKeyRing(env);
+        if (this.currentGeneration !== null && !this.teardownRecoveryRequired) {
+          this.logRoomStarted();
+        }
       } catch {
         // A rejected blockConcurrencyWhile callback prevents fetch() from
         // returning our fixed fail-closed response. Preserve the failure on
@@ -657,13 +660,25 @@ export class RendezvousRoom extends DurableObject<CoreEnv> {
   async hasLiveServerControl(): Promise<boolean> {
     await this.initialized;
     if (this.initializationFailed || this.teardownRecoveryRequired) return false;
-    // Same predicate as currentOpenServers(), without its teardown retries.
+    return this.holdsCurrentOpenServer();
+  }
+
+  /** Same predicate as currentOpenServers(), without its teardown retries. */
+  private holdsCurrentOpenServer(): boolean {
     return this.ctx.getWebSockets("server").some((socket) => {
       if (socket.readyState !== WebSocket.OPEN) return false;
       const attachment = readServerAttachment(socket);
       return attachment?.current === true &&
         attachment.generation === this.currentGeneration;
     });
+  }
+
+  private logRoomStarted(): void {
+    try {
+      logRendezvousRoomStarted(this.holdsCurrentOpenServer() ? "live" : "none");
+    } catch {
+      // A diagnostic must never fail room initialization.
+    }
   }
 
   async alarm(): Promise<void> {

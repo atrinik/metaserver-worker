@@ -477,6 +477,12 @@ async function closeRoomServersForCleanup(
   });
 }
 
+function roomStartedCalls(spy: { mock: { calls: unknown[][] } }): unknown[][] {
+  return spy.mock.calls.filter(([entry]) =>
+    typeof entry === "object" && entry !== null &&
+    (entry as { event?: unknown }).event === "rendezvous_room_started");
+}
+
 async function currentControlIds(
   stub: DurableObjectStub<RendezvousRoom>,
 ): Promise<string[]> {
@@ -3498,6 +3504,54 @@ describe("RendezvousRoom hibernation, expiry, and privacy", () => {
     } finally {
       logged.mockRestore();
       closeForCleanup(server);
+    }
+  });
+
+  it("logs a live control when a published room restarts from hibernation", async () => {
+    const stub = room("room-started-live");
+    const server = await connect(stub, "server");
+    await evictDurableObject(stub);
+    const logged = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    try {
+      await runInDurableObject(stub, async () => undefined);
+      expect(roomStartedCalls(logged)).toEqual([[{
+        event: "rendezvous_room_started",
+        control: "live",
+      }]]);
+    } finally {
+      logged.mockRestore();
+      closeForCleanup(server);
+    }
+  });
+
+  it("logs no control when a published room restarts after losing it", async () => {
+    const stub = room("room-started-none");
+    const server = await connect(stub, "server");
+    server.close(1000, "done");
+    await vi.waitFor(async () => {
+      expect(await currentControlIds(stub)).toEqual([]);
+    });
+    await evictDurableObject(stub);
+    const logged = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    try {
+      await runInDurableObject(stub, async () => undefined);
+      expect(roomStartedCalls(logged)).toEqual([[{
+        event: "rendezvous_room_started",
+        control: "none",
+      }]]);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it("does not log a start for a room that was never published", async () => {
+    const stub = room("room-started-unpublished");
+    const logged = vi.spyOn(console, "info").mockImplementation(() => undefined);
+    try {
+      await runInDurableObject(stub, async () => undefined);
+      expect(roomStartedCalls(logged)).toEqual([]);
+    } finally {
+      logged.mockRestore();
     }
   });
 

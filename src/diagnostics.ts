@@ -50,6 +50,19 @@ export function logBlacklistMatch(
   });
 }
 
+export type RendezvousRoomControl = "live" | "none";
+
+/**
+ * Deliberate exception to "do not log routine success": one line each time a
+ * published rendezvous room's instance is constructed (first use, hibernation
+ * wake, or a platform reset). `none` shortly after a server's transport error,
+ * with no `rendezvous_control_disconnected` from the room, shows the platform
+ * dropped the hibernated control without running a close handler.
+ */
+export function logRendezvousRoomStarted(control: RendezvousRoomControl): void {
+  console.info({ event: "rendezvous_room_started", control });
+}
+
 export function logUnexpectedError(
   handler: DiagnosticHandler,
   code: UnexpectedErrorCode,
